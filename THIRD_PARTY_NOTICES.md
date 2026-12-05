@@ -1,0 +1,24 @@
+# Third-party notices
+
+PocketScreen is licensed under Apache-2.0. Copyright 2026 timotheegao. Third-party components retain the terms below. [PocketScreen license](LICENSE) · [Source repository](https://github.com/timotheegao/PocketScreen)
+
+PocketScreen redistributes the local copy of rootshell-vnc and uses the SwiftPM packages below at the revisions in [Package.resolved](PocketScreen.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved). The linked notice files are included in the built app and can be read offline.
+
+| Component | Version | License and attribution |
+| --- | --- | --- |
+| [rootshell-vnc](https://github.com/kitknox/rootshell-vnc/tree/93d900fdebafef20239df732f0a72cb071b29796) | 0.1.52 plus local changes | [MIT, Rootshell LLC and Kit Knox](PocketScreen/Resources/Licenses/rootshell-vnc.txt) |
+| [BigInt](https://github.com/attaswift/BigInt/tree/e07e00fa1fd435143a2dcf8b7eec9a7710b2fdfe) | 5.7.0 | [MIT, Károly Lőrentey](PocketScreen/Resources/Licenses/BigInt.txt) |
+| [SwiftNIO](https://github.com/apple/swift-nio/tree/e932d3c4d8f77433c8f7093b5ebcbf91463948a0) | 2.95.0 | [Apache-2.0 and upstream NOTICE, with MIT and BSD-3-Clause notices for nested components](PocketScreen/Resources/Licenses/swift-nio.txt) |
+| [SwiftNIO SSL](https://github.com/apple/swift-nio-ssl/tree/173cc69a058623525a58ae6710e2f5727c663793) | 2.36.0 | [Apache-2.0 and upstream NOTICE, with BoringSSL license and acknowledgments](PocketScreen/Resources/Licenses/swift-nio-ssl.txt) |
+| [SwiftNIO Transport Services](https://github.com/apple/swift-nio-transport-services/tree/60c3e187154421171721c1a38e800b390680fb5d) | 1.26.0 | [Apache-2.0](PocketScreen/Resources/Licenses/swift-nio-transport-services.txt) |
+| [Swift Atomics](https://github.com/apple/swift-atomics/tree/0442cb5a3f98ab802acb777929fdb446bda11a34) | 1.3.1 | [Apache-2.0 with Swift runtime library exception](PocketScreen/Resources/Licenses/swift-atomics.txt) |
+| [Swift Collections](https://github.com/apple/swift-collections/tree/1fafba0208bc3daf47ecd707fc41d2f40c4337e7) | 1.7.7 | [Apache-2.0 with Swift runtime library exception](PocketScreen/Resources/Licenses/swift-collections.txt) |
+| [Swift System](https://github.com/apple/swift-system/tree/640e5755b5826f4437eaeedd366fd776737db62c) | 1.9.0 | [Apache-2.0 with Swift runtime library exception](PocketScreen/Resources/Licenses/swift-system.txt), resolved by SwiftPM |
+
+SwiftNIO's notices cover llhttp and uSHET's `cpp_magic.h` under MIT and FreeBSD's SHA-1 implementation under BSD-3-Clause. The app links SwiftNIO's core and TLS products. SwiftNIO's HTTP and WebSocket products are outside the app target's dependency graph, and their notices are retained here for completeness.
+
+SwiftNIO SSL vendors [BoringSSL at revision `817ab07e`](https://github.com/google/boringssl/blob/817ab07ebb53da35afea409ab9328f578492832d/LICENSE). This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit and cryptographic software written by Eric Young.
+
+## Vendored rootshell-vnc
+
+The [vendor directory](Vendor/rootshell-vnc) preserves the upstream license. PocketScreen carries the runtime sources and localization resources, with local changes to the package manifest, display sizing, frame presentation, input retirement, diagnostics, and session handoff. It omits the upstream example app, tests, and diagnostic tools.

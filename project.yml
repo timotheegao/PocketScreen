@@ -1,0 +1,99 @@
+name: PocketScreen
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "27.2"
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.2"
+    CURRENT_PROJECT_VERSION: "7"
+    LM_SKIP_METADATA_EXTRACTION: YES
+packages:
+  rootshell-vnc:
+    path: Vendor/rootshell-vnc
+targets:
+  PocketScreen:
+    type: application
+    platform: iOS
+    sources:
+      - path: PocketScreen
+      - path: LICENSE
+        buildPhase: resources
+      - path: NOTICE
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(POCKETSCREEN_BUNDLE_IDENTIFIER)"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: PocketScreen/Resources/Info.plist
+      properties:
+        CADisableMinimumFrameDurationOnPhone: true
+        CFBundleDisplayName: "PocketScreen"
+        CFBundleDevelopmentRegion: "en"
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        CFBundleIdentifier: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: "$(PRODUCT_NAME)"
+        CFBundlePackageType: "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: "PocketScreen uses your local network to find nearby Macs and connect to the ones you choose."
+        NSBonjourServices:
+          - _rfb._tcp
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      - package: rootshell-vnc
+        product: rootshellVNC
+      - package: rootshell-vnc
+        product: RFBProtocol
+  PocketScreenTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PocketScreenTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(POCKETSCREEN_BUNDLE_IDENTIFIER).Tests"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: PocketScreen
+  PocketScreenUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [PocketScreenUITests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(POCKETSCREEN_BUNDLE_IDENTIFIER).UITests"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: PocketScreen
+schemes:
+  PocketScreen:
+    build:
+      targets:
+        PocketScreen: all
+    test:
+      targets:
+        - PocketScreenTests
+        - PocketScreenUITests
+      gatherCoverageData: false

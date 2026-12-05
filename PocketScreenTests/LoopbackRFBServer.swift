@@ -1,0 +1,210 @@
+import Darwin
+import Foundation
+import RFBProtocol
+
+/// A bounded TCP fixture. All client I/O runs on a serial background queue.
+final class LoopbackRFBServer: @unchecked Sendable {
+    enum Fault: Error { case system(Int32), unexpectedInput, clientClosed }
+
+    struct Script: Sendable {
+        var fragments: [Data]
+        var version: ProtocolVersion = .v3_8
+        var securityTypes: [UInt8] = [1]
+        var servesDesktop = false
+        var closeOnReturn = false
+        var sendsFrames = true
+        var extendedDesktop = false
+        var loginWindow = false
+    }
+
+    enum Input: Equatable {
+        case pointer(UInt8, UInt16, UInt16)
+        case key(Bool, UInt32)
+        case resize(UInt16, UInt16)
+    }
+
+    let port: UInt16
+    private let listener: Int32
+    private let queue = DispatchQueue(label: "PocketScreenTests.RFB")
+    private let recording = NSLock()
+    private var inputs: [Input] = []
+    private var versions: [Data] = []
+    private var clientClosed = false
+
+    init(scripts: [Script]) throws {
+        let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw Fault.system(errno) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let binding = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, length) }
+        }
+        let name = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }
+        }
+        guard binding == 0, name == 0, listen(descriptor, 4) == 0 else {
+            let error = errno
+            Darwin.close(descriptor)
+            throw Fault.system(error)
+        }
+
+        listener = descriptor
+        port = UInt16(bigEndian: address.sin_port)
+        queue.async { [self] in
+            defer { Darwin.close(listener) }
+            for script in scripts {
+                do { try serveNext(script) }
+                catch Fault.clientClosed { recordClosed() }
+                // A retired transport may reset a socket with unread framebuffer data.
+                catch Fault.system(let code) where code == ECONNRESET || code == EPIPE || code == ENOTCONN {
+                    recordClosed()
+                }
+                catch { break }
+            }
+        }
+    }
+
+    var observedInputs: [Input] { recording.withLock { inputs } }
+    var receivedVersions: [Data] { recording.withLock { versions } }
+    var didClose: Bool { recording.withLock { clientClosed } }
+
+    private func recordClosed() { recording.withLock { clientClosed = true } }
+
+    private func serveNext(_ script: Script) throws {
+        var pending = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        guard poll(&pending, 1, 10_000) == 1 else { throw Fault.system(ETIMEDOUT) }
+        let client = accept(listener, nil, nil)
+        guard client >= 0 else { throw Fault.system(errno) }
+        defer { Darwin.close(client) }
+        var one: Int32 = 1
+        var timeout = timeval(tv_sec: 8, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        for fragment in script.fragments {
+            try send(fragment, to: client)
+            if script.fragments.count > 1 { Thread.sleep(forTimeInterval: 0.025) }
+        }
+        let version = try receive(12, from: client)
+        recording.withLock { versions.append(version) }
+        guard version == script.version.wireBytes() else { throw Fault.unexpectedInput }
+        try send(Data([UInt8(script.securityTypes.count)] + script.securityTypes), to: client)
+        if !script.servesDesktop {
+            _ = try receive(1, from: client)
+            throw Fault.unexpectedInput
+        }
+
+        guard try receive(1, from: client) == Data([1]) else { throw Fault.unexpectedInput }
+        try send(Data(repeating: 0, count: 4), to: client)
+        _ = try receive(1, from: client)
+        try serverInit(to: client)
+        try readClientMessages(client, script: script)
+    }
+
+    private func serverInit(to client: Int32) throws {
+        let name = Data("Loopback Desktop".utf8)
+        var packet = Data([0, 160, 0, 96])
+        packet.append(contentsOf: [
+            32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0
+        ])
+        packet.append(contentsOf: [0, 0, 0, UInt8(name.count)])
+        packet.append(name)
+        try send(packet, to: client)
+    }
+
+    private func sendFrame(to client: Int32, resize: Bool, extendedDesktop: Bool) throws {
+        let width = resize ? 192 : 160
+        let height = 96
+        var frame = Data([0, 0, 0, resize ? 2 : 1])
+        if resize {
+            let encoding: UInt8 = extendedDesktop ? 204 : 33  // -308 or -223
+            if extendedDesktop {
+                frame.append(contentsOf: [0, 0, 0, 0, 0, UInt8(width), 0, UInt8(height), 255, 255, 254, encoding])
+                frame.append(contentsOf: [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, UInt8(width), 0, UInt8(height), 0, 0, 0, 0])
+            } else {
+                frame.append(contentsOf: [0, 0, 0, 0, 0, UInt8(width), 0, UInt8(height), 255, 255, 255, encoding])
+            }
+        }
+        frame.append(contentsOf: [0, 0, 0, 0, 0, UInt8(width), 0, UInt8(height), 0, 0, 0, 0])
+        for _ in 0..<height {
+            for x in 0..<width {
+                frame.append(contentsOf: x < width / 2 ? [0, 0, 255, 255] : [0, 255, 0, 255])
+            }
+        }
+        try send(frame, to: client)
+    }
+
+    /// Valid DisplayInfo2 v5 with session flags and no display records.
+    private func sendLoginWindow(_ locked: Bool, to client: Int32) throws {
+        var update = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 81, 0, 18, 0, 5])
+        update.append(Data(repeating: 0, count: 12))
+        update.append(contentsOf: [0, 0, 0, locked ? 0x1c : 0x04])
+        try send(update, to: client)
+    }
+
+    private func readClientMessages(_ client: Int32, script: Script) throws {
+        var requestedFrames = 0
+        while true {
+            let kind = try receive(1, from: client).first
+            switch kind {
+            case 0: _ = try receive(19, from: client)
+            case 2:
+                let header = try receive(3, from: client)
+                _ = try receive(Int(word(header, at: 1)) * 4, from: client)
+            case 3:
+                _ = try receive(9, from: client)
+                requestedFrames += 1
+                if script.loginWindow && requestedFrames == 2 { try sendLoginWindow(true, to: client) }
+                if script.sendsFrames, requestedFrames <= 2 { try sendFrame(to: client, resize: requestedFrames == 2, extendedDesktop: script.extendedDesktop) }
+            case 4:
+                let body = try receive(7, from: client)
+                let keysym = (UInt32(word(body, at: 3)) << 16) | UInt32(word(body, at: 5))
+                recording.withLock { inputs.append(.key(body[0] != 0, keysym)) }
+                if body[0] == 0, keysym == 0xff0d {
+                    if script.closeOnReturn { return }
+                    if script.loginWindow { try sendLoginWindow(false, to: client) }
+                }
+            case 5:
+                let body = try receive(5, from: client)
+                recording.withLock { inputs.append(.pointer(body[0], word(body, at: 1), word(body, at: 3))) }
+            case 251:
+                let header = try receive(7, from: client)
+                _ = try receive(Int(header[5]) * 16, from: client)
+                recording.withLock { inputs.append(.resize(word(header, at: 1), word(header, at: 3))) }
+            default: throw Fault.unexpectedInput
+            }
+        }
+    }
+
+    private func word(_ data: Data, at index: Int) -> UInt16 {
+        UInt16(data[index]) << 8 | UInt16(data[index + 1])
+    }
+
+    private func receive(_ count: Int, from client: Int32) throws -> Data {
+        var buffer = Data(count: count)
+        var offset = 0
+        while offset < count {
+            let amount = buffer.withUnsafeMutableBytes {
+                recv(client, $0.baseAddress!.advanced(by: offset), count - offset, 0)
+            }
+            if amount == 0 { throw Fault.clientClosed }
+            guard amount > 0 else { throw Fault.system(errno) }
+            offset += amount
+        }
+        return buffer
+    }
+
+    private func send(_ buffer: Data, to client: Int32) throws {
+        var offset = 0
+        while offset < buffer.count {
+            let amount = buffer.withUnsafeBytes {
+                Darwin.send(client, $0.baseAddress!.advanced(by: offset), buffer.count - offset, 0)
+            }
+            guard amount > 0 else { throw Fault.system(errno) }
+            offset += amount
+        }
+    }
+}

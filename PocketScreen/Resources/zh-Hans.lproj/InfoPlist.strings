@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "PocketScreen";
+"NSLocalNetworkUsageDescription" = "PocketScreen 需要访问本地网络，以发现附近的 Mac 并连接你选择的设备。";

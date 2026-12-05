@@ -1,0 +1,3 @@
+// Copy this file to Local.xcconfig and fill in your signing identity.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+POCKETSCREEN_BUNDLE_IDENTIFIER = com.example.PocketScreen

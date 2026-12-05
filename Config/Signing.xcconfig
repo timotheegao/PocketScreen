@@ -1,0 +1,4 @@
+DEVELOPMENT_TEAM =
+POCKETSCREEN_BUNDLE_IDENTIFIER = org.pocketscreen.PocketScreen
+
+#include? "Local.xcconfig"
