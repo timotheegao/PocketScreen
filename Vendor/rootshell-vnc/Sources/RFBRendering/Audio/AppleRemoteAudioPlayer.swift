@@ -49,9 +49,45 @@ public struct AppleRemoteAudioPlaybackTiming: Sendable, Equatable {
 /// compressed samples are rendered by AVSampleBufferAudioRenderer, which keeps
 /// decode and output hardware selection inside AVFoundation on macOS and iOS.
 public final class AppleRemoteAudioPlayer: @unchecked Sendable {
-    private let queue = DispatchQueue(
+    package enum PlaybackPhase: Sendable, Equatable {
+        case muted, buffering, running, unavailable
+    }
+
+    private struct Gate {
+        var allowed = true
+        var stopped = false
+        var revision: UInt64 = 0
+    }
+
+    private let gateLock = NSLock()
+    private var gate = Gate()
+    private var phase: PlaybackPhase = .buffering
+    private var phaseHandler: (@Sendable (PlaybackPhase) -> Void)?
+    private static let audioQueue = DispatchQueue(
         label: "com.rootshell.vnc.remote-audio",
         qos: .userInitiated)
+    private var queue: DispatchQueue { Self.audioQueue }
+    struct AudioSessionActions: Sendable {
+        let activate: @Sendable () throws -> Void
+        let deactivate: @Sendable () throws -> Void
+
+        static let system = Self(
+            activate: {
+                #if os(iOS)
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                #endif
+            },
+            deactivate: {
+                #if os(iOS)
+                try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+                #endif
+            }
+        )
+    }
+
+    private let audioSession: AudioSessionActions
     private let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let formatDescription: CMAudioFormatDescription
@@ -114,10 +150,17 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         AppleRemoteAudioRTPDepacketizer.canHandle(data)
     }
 
-    public init(
-        playbackTimingSink:
-            (@Sendable (AppleRemoteAudioPlaybackTiming) -> Void)? = nil
+    public convenience init(
+        playbackTimingSink: (@Sendable (AppleRemoteAudioPlaybackTiming) -> Void)? = nil
     ) throws {
+        try self.init(playbackTimingSink: playbackTimingSink, audioSession: .system)
+    }
+
+    init(
+        playbackTimingSink: (@Sendable (AppleRemoteAudioPlaybackTiming) -> Void)? = nil,
+        audioSession: AudioSessionActions
+    ) throws {
+        self.audioSession = audioSession
         self.playbackTimingSink = playbackTimingSink
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Double(AppleRemoteAudioRTPDepacketizer.sampleRate),
@@ -154,8 +197,9 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             self?.queue.async { [weak self] in
-                self?.resetPlaybackState(flushRenderer: true)
-                self?.log.warning("Remote audio was flushed by the output device; restarting timeline")
+                guard let self, self.playbackRevision != nil else { return }
+                self.resetPlaybackState(flushRenderer: true)
+                self.log.warning("Remote audio was flushed by the output device; restarting timeline")
             }
         }
     }
@@ -166,30 +210,83 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         }
     }
 
-    /// Enqueue a decrypted RTP packet. Non-audio packets are ignored so this is
-    /// safe to call directly from the transport's shared media sink.
+    package var playbackGateRevision: UInt64 { gateLock.withLock { gate.revision } }
+
+    private var playbackRevision: UInt64? {
+        gateLock.withLock { gate.allowed && !gate.stopped ? gate.revision : nil }
+    }
+
+    private func publish(_ next: PlaybackPhase) {
+        guard phase != next else { return }
+        phase = next
+        phaseHandler?(next)
+    }
+
+    package func setPhaseHandler(_ handler: (@Sendable (PlaybackPhase) -> Void)?) {
+        gateLock.withLock {
+            guard !gate.stopped else { return }
+            queue.async { [self] in
+                phaseHandler = handler
+                handler?(phase)
+            }
+        }
+    }
+
+    package func setPlaybackAllowed(_ allowed: Bool) {
+        updatePlaybackGate(allowed)
+    }
+
+    func updatePlaybackGate(_ allowed: Bool) {
+        gateLock.withLock {
+            guard !gate.stopped, gate.allowed != allowed else { return }
+            gate.allowed = allowed
+            gate.revision &+= 1
+            let revision = gate.revision
+            queue.async { [self] in
+                renderer.isMuted = true
+                resetPlaybackState(flushRenderer: true)
+                if !allowed { deactivateAudioSessionIfNeeded() }
+                let current = gateLock.withLock { !gate.stopped && gate.revision == revision }
+                guard current else { return }
+                renderer.isMuted = !allowed
+                publish(allowed ? .buffering : .muted)
+            }
+        }
+    }
+
     public func enqueueRTPPacket(_ data: Data) {
-        guard Self.canHandleRTPPacket(data) else { return }
+        guard let revision = playbackRevision, Self.canHandleRTPPacket(data) else { return }
         queue.async { [weak self] in
-            self?.processRTPPacket(data)
+            guard let self, self.playbackRevision == revision else { return }
+            self.processRTPPacket(data, revision: revision)
         }
     }
 
-    /// Discard compressed samples and establish a fresh RTP/playback timeline
-    /// after a media renegotiation or application suspension boundary.
     public func reset() {
+        guard let revision = playbackRevision else { return }
         queue.async { [weak self] in
-            self?.resetPlaybackState(flushRenderer: true)
+            guard let self, self.playbackRevision == revision else { return }
+            self.resetPlaybackState(flushRenderer: true)
+            self.publish(.buffering)
         }
     }
 
-    /// Stop playback and release the iOS audio session when the VNC connection
-    /// ends or the user has disabled remote audio.
     public func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            resetPlaybackState(flushRenderer: true)
-            deactivateAudioSessionIfNeeded()
+        gateLock.withLock {
+            guard !gate.stopped else { return }
+            gate.stopped = true
+            gate.allowed = false
+            gate.revision &+= 1
+            queue.async { [self] in
+                phaseHandler = nil
+                renderer.isMuted = true
+                if let automaticFlushObserver {
+                    NotificationCenter.default.removeObserver(automaticFlushObserver)
+                    self.automaticFlushObserver = nil
+                }
+                resetPlaybackState(flushRenderer: true)
+                deactivateAudioSessionIfNeeded()
+            }
         }
     }
 
@@ -232,7 +329,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func processRTPPacket(_ data: Data) {
+    private func processRTPPacket(_ data: Data, revision: UInt64) {
         do {
             let packet = try AppleRemoteAudioRTPDepacketizer.parse(data)
             if !hasLoggedFirstPacket {
@@ -254,17 +351,14 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
             }
             for orderedPacket in reorderBuffer.enqueue(packet) {
                 noteOrderedPacket(orderedPacket)
-                try enqueueAccessUnits(from: orderedPacket)
+                try enqueueAccessUnits(from: orderedPacket, revision: revision)
             }
         } catch {
             malformedPacketCount &+= 1
             if malformedPacketCount == 1 || malformedPacketCount.isMultiple(of: 256) {
                 let packetDetail: String
                 if let rtp = try? RTPDemuxer().parsePacket(data) {
-                    let prefix = rtp.payload.prefix(16).map {
-                        String(format: "%02x", $0)
-                    }.joined(separator: " ")
-                    packetDetail = " payloadBytes=\(rtp.payload.count) prefix=[\(prefix)]"
+                    packetDetail = " payloadBytes=\(rtp.payload.count)"
                 } else {
                     packetDetail = " packetBytes=\(data.count)"
                 }
@@ -277,10 +371,20 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     }
 
     private func enqueueAccessUnits(
-        from packet: AppleRemoteAudioRTPPacket
+        from packet: AppleRemoteAudioRTPPacket, revision: UInt64
     ) throws {
         guard !packet.accessUnits.isEmpty else { return }
+        guard playbackRevision == revision else { return }
         activateAudioSessionIfNeeded()
+        guard playbackRevision == revision else {
+            deactivateAudioSessionIfNeeded()
+            return
+        }
+        guard hasActivatedAudioSession else {
+            publish(.unavailable)
+            return
+        }
+        if !isRunning { publish(.buffering) }
 
         let base = baseRTPTimestamp ?? packet.timestamp
         if baseRTPTimestamp == nil { baseRTPTimestamp = base }
@@ -363,6 +467,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
                 resetPlaybackState(flushRenderer: true)
                 return
             }
+            guard playbackRevision == revision else { return }
             renderer.enqueue(sampleBuffer)
             enqueuedAccessUnitCount += 1
 
@@ -375,6 +480,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
                 }
                 synchronizer.setRate(0, time: .invalid)
                 isRunning = false
+                publish(.unavailable)
                 return
             }
         }
@@ -385,8 +491,10 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         if !isRunning, enqueuedAccessUnitCount >= prerollAccessUnitTarget {
             let hostTimeNanos = DispatchTime.now().uptimeNanoseconds
             playbackStartHostTime = CMClockGetTime(CMClockGetHostTimeClock())
+            guard playbackRevision == revision else { return }
             synchronizer.setRate(1, time: .zero)
             isRunning = true
+            publish(.running)
             lastCushionAdjustmentNanos = hostTimeNanos
             let rendererLeadNanos = measuredRendererLeadNanos()
             leadController.restartTimeline(
@@ -491,10 +599,12 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         }
         setPlaybackRate(adjustment.rate)
         let generation = rateAdjustmentGeneration
+        let revision = playbackRevision
         queue.asyncAfter(
             deadline: .now() + .nanoseconds(Int(adjustment.durationNanos))
         ) { [weak self] in
-            guard let self, generation == rateAdjustmentGeneration else { return }
+            guard let self, generation == rateAdjustmentGeneration,
+                  let revision, playbackRevision == revision else { return }
             setPlaybackRate(1)
             leadController.finishAdjustment(
                 nowNanos: DispatchTime.now().uptimeNanoseconds)
@@ -509,7 +619,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         rateAdjustmentGeneration &+= 1
         guard rate != playbackRate else { return }
         playbackRate = rate
-        if isRunning {
+        if isRunning, playbackRevision != nil {
             synchronizer.setRate(rate, time: .invalid)
         }
     }
@@ -666,14 +776,11 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
 
     private func activateAudioSessionIfNeeded() {
         guard !hasActivatedAudioSession else { return }
-        #if os(iOS)
         let now = DispatchTime.now().uptimeNanoseconds
         guard now >= nextAudioSessionAttemptNanos else { return }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+            try audioSession.activate()
             hasActivatedAudioSession = true
             if audioSessionFailureCount > 0 {
                 let failures = audioSessionFailureCount
@@ -700,9 +807,6 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
                         + "(attempt \(failures)): \(error.localizedDescription)")
             }
         }
-        #else
-        hasActivatedAudioSession = true
-        #endif
     }
 
     private func deactivateAudioSessionIfNeeded() {
@@ -714,15 +818,11 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         audioSessionFailureCount = 0
 
         guard hasActivatedAudioSession else { return }
-        #if os(iOS)
         do {
-            try AVAudioSession.sharedInstance().setActive(
-                false,
-                options: [.notifyOthersOnDeactivation])
+            try audioSession.deactivate()
         } catch {
             log.warning("Could not deactivate the audio output session: \(error.localizedDescription)")
         }
-        #endif
         hasActivatedAudioSession = false
     }
 }

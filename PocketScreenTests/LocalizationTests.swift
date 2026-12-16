@@ -21,6 +21,11 @@ struct LocalizationTests {
         let permission = "NSLocalNetworkUsageDescription"
         #expect(english[permission]?.contains("local network") == true)
         #expect(chinese[permission]?.contains("本地网络") == true)
+        #expect(english["NSFaceIDUsageDescription"]?.contains("Face ID") == true)
+        #expect(chinese["NSFaceIDUsageDescription"]?.contains("面容 ID") == true)
+        #expect(Bundle.main.infoDictionary?["NSFaceIDUsageDescription"] != nil)
+        #expect(Bundle.main.infoDictionary?["NSMicrophoneUsageDescription"] == nil)
+        #expect(Bundle.main.infoDictionary?["UIBackgroundModes"] == nil)
     }
 
     private func catalog(_ table: String, language: String) throws -> [String: String] {

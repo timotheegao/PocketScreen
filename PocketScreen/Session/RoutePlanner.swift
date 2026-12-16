@@ -57,7 +57,27 @@ enum RouteCandidate: Equatable, Sendable {
     }
 }
 
+struct RouteSchedule: Equatable, Sendable {
+    var lan: [RouteCandidate]
+    var tail: RouteCandidate?
+    var headStart: Duration
+}
+
 struct RoutePlanner {
+    func schedule(for profile: MacProfile, path: PathSnapshot) -> RouteSchedule {
+        var lan: [RouteCandidate] = []
+        var tail: RouteCandidate?
+        for candidate in candidates(for: profile) {
+            switch candidate {
+            case .bonjour where path.isCellularOnly: continue
+            case .address(let endpoint) where endpoint.kind == .tailscale: tail = candidate
+            default: lan.append(candidate)
+            }
+        }
+        let delay: Duration = lan.isEmpty || tail == nil ? .zero : .milliseconds(path.isCellularOnly ? 350 : 450)
+        return RouteSchedule(lan: lan, tail: tail, headStart: delay)
+    }
+
     func candidates(for profile: MacProfile) -> [RouteCandidate] {
         var routes: [RouteCandidate] = []
         if profile.routePreference != .tailscaleOnly {
@@ -102,7 +122,7 @@ struct EndpointResolver: Sendable {
 
 enum SessionError: LocalizedError, Equatable {
     case noRoute, unreachable, connectionRefused, timeout, permissionDenied, invalidBanner, unsupportedSecurity
-    case handshakeFailed, missingPassword, fixedCredentialField, authentication, disconnected
+    case wifiOrAddressRequired, handshakeFailed, missingPassword, fixedCredentialField, authentication, disconnected
 
     var isTransportFailure: Bool {
         switch self {
@@ -113,6 +133,7 @@ enum SessionError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .wifiOrAddressRequired: String(localized: "Connect to Wi-Fi or add an address for this Mac.")
         case .noRoute: String(localized: "Add a connection address for this Mac.")
         case .unreachable: String(localized: "Make sure your Mac is on with Screen Sharing enabled, then check the network and port.")
         case .connectionRefused: String(localized: "The Mac refused the connection. Check that Screen Sharing is on.")

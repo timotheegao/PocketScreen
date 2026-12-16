@@ -10,8 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "1.2"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.3"
+    CURRENT_PROJECT_VERSION: "8"
     LM_SKIP_METADATA_EXTRACTION: YES
 packages:
   rootshell-vnc:
@@ -44,6 +44,7 @@ targets:
         CFBundlePackageType: "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSFaceIDUsageDescription: "Use Face ID to confirm it’s you before sending your saved password to unlock your Mac."
         NSLocalNetworkUsageDescription: "PocketScreen uses your local network to find nearby Macs and connect to the ones you choose."
         NSBonjourServices:
           - _rfb._tcp

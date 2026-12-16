@@ -9,8 +9,8 @@ struct BonjourServiceIdentity: Codable, Identifiable, Equatable, Hashable, Senda
 
 enum RouteKind: String, Codable, Sendable {
     case lan, tailscale
-    var title: String { self == .lan ? String(localized: "Local Wi-Fi") : "Tailscale" }
-    var connectionTitle: String { self == .lan ? String(localized: "Direct Wi-Fi") : String(localized: "Remote via Tailscale") }
+    var title: String { self == .lan ? String(localized: "Local Network") : "Tailscale" }
+    var connectionTitle: String { self == .lan ? String(localized: "Direct Connection") : String(localized: "Remote via Tailscale") }
     var explanation: String {
         self == .lan ? String(localized: "Connect on the same Wi-Fi as your Mac for a fast, direct connection.")
             : String(localized: "Connect away from home. Both devices must be on the same Tailscale network.")
@@ -63,6 +63,26 @@ enum DisplaySizingMode: String, Codable, CaseIterable, Sendable {
     var title: String { self == .matchClient ? String(localized: "Match Window (Default)") : String(localized: "Use Mac Display Size") }
 }
 
+enum BandwidthPreference: String, Codable, CaseIterable, Sendable {
+    case auto, full, constrained
+
+    var title: String {
+        switch self {
+        case .auto: String(localized: "Automatic (Recommended)")
+        case .full: String(localized: "High Bitrate (Full)")
+        case .constrained: String(localized: "Data Saver (Constrained)")
+        }
+    }
+}
+
+struct SessionPreferences: Equatable, Sendable {
+    var performanceMode = ConnectionPerformanceMode.autoHighPerformance
+    var displaySizingMode = DisplaySizingMode.matchClient
+    var playRemoteAudio = false
+    var bandwidthPreference = BandwidthPreference.auto
+    var autoReceiveClipboard = false
+}
+
 struct MacProfile: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     var name: String
@@ -77,6 +97,9 @@ struct MacProfile: Codable, Identifiable, Equatable, Sendable {
     var preferredInputMode: InputMode = .trackpad
     var performanceMode: ConnectionPerformanceMode = .autoHighPerformance
     var displaySizingMode: DisplaySizingMode = .matchClient
+    var playRemoteAudio = false
+    var bandwidthPreference = BandwidthPreference.auto
+    var autoReceiveClipboard = false
     var rememberPassword = false
     var lastConnectedAt: Date?
     var lastRouteKind: RouteKind?
@@ -105,6 +128,25 @@ struct MacProfile: Codable, Identifiable, Equatable, Sendable {
         lastRouteKind = try values.decodeIfPresent(RouteKind.self, forKey: .lastRouteKind)
         performanceMode = try values.decodeIfPresent(ConnectionPerformanceMode.self, forKey: .performanceMode) ?? .autoHighPerformance
         displaySizingMode = try values.decodeIfPresent(DisplaySizingMode.self, forKey: .displaySizingMode) ?? .matchClient
+        playRemoteAudio = try values.decodeIfPresent(Bool.self, forKey: .playRemoteAudio) ?? false
+        bandwidthPreference = try values.decodeIfPresent(String.self, forKey: .bandwidthPreference)
+            .flatMap(BandwidthPreference.init(rawValue:)) ?? .auto
+        autoReceiveClipboard = try values.decodeIfPresent(Bool.self, forKey: .autoReceiveClipboard) ?? false
+    }
+
+    var sessionPreferences: SessionPreferences {
+        get {
+            .init(performanceMode: performanceMode, displaySizingMode: displaySizingMode,
+                  playRemoteAudio: playRemoteAudio, bandwidthPreference: bandwidthPreference,
+                  autoReceiveClipboard: autoReceiveClipboard)
+        }
+        set {
+            performanceMode = newValue.performanceMode
+            displaySizingMode = newValue.displaySizingMode
+            playRemoteAudio = newValue.playRemoteAudio
+            bandwidthPreference = newValue.bandwidthPreference
+            autoReceiveClipboard = newValue.autoReceiveClipboard
+        }
     }
 
     var hasPermittedRoute: Bool {

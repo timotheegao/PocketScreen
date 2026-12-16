@@ -3,6 +3,12 @@ import Testing
 @testable import PocketScreen
 
 struct ConnectionIssueTests {
+    @Test func cellularBonjourHintOffersAnAddressOrWiFi() {
+        let issue = ConnectionIssue(.wifiOrAddressRequired, profile: MacProfile(name: "Fixture"), currentRoute: .lan)
+        #expect(issue.suggestion == SessionError.wifiOrAddressRequired.errorDescription)
+        #expect(!issue.offersSettings)
+    }
+
     @Test func connectionHintsFollowTheChosenRoute() {
         var profile = MacProfile(name: "Studio")
         profile.lanHost = "studio.local"

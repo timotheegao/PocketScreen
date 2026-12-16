@@ -113,6 +113,37 @@ struct KeychainCredentialStoreTests {
         #expect(model.error != nil)
     }
 
+    @Test func savingPreferencesMergesLatestProfileWithoutReadingOrReplacingPassword() async throws {
+        let store = FailingCredentialStore()
+        let model = PocketScreenModel(fixture: "hosts", credentialStore: store)
+        var profile = try #require(model.profiles.profiles.first)
+        profile.rememberPassword = true
+        try model.archive(profile, newPassword: "fixture")
+        model.connect(profile, route: .tailscaleOnly)
+        try await waitForConnection(model)
+        let run = try #require(model.activeRun)
+        #expect(run.request.routePreference == .tailscaleOnly)
+        let reads = store.reads
+        let writes = store.writes
+        var latest = try #require(model.profiles.profiles.first)
+        latest.lanPort = 5908
+        try model.profiles.save(latest)
+        var settings = profile.sessionPreferences
+        settings.playRemoteAudio = true
+        settings.bandwidthPreference = .constrained
+        try model.savePreferences(for: profile.id, settings)
+        let saved = try #require(model.profiles.profiles.first)
+        #expect(saved.sessionPreferences == settings)
+        #expect(saved.lanPort == 5908 && saved.routePreference == profile.routePreference)
+        #expect(store.reads == reads && store.writes == writes)
+        try store.save("changed", profileID: profile.id, username: profile.username)
+        #expect(try run.readAuthenticatedSavedPassword() == nil)
+        latest.username = "different"
+        try model.profiles.save(latest)
+        try model.savePreferences(for: profile.id, settings)
+        #expect(model.profiles.profiles.first == latest)
+    }
+
     @Test func storesDeviceOnlyItemAndProfileJSONContainsNoCredential() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -152,17 +183,21 @@ struct KeychainCredentialStoreTests {
 private final class FailingCredentialStore: CredentialStoring {
     private let store = FixtureCredentialStore()
     var rejectWrites = false
+    private(set) var reads = 0
+    private(set) var writes = 0
 
     func contains(profileID: UUID, username: String) throws -> Bool {
         try store.contains(profileID: profileID, username: username)
     }
 
     func password(profileID: UUID, username: String) throws -> String? {
-        try store.password(profileID: profileID, username: username)
+        reads += 1
+        return try store.password(profileID: profileID, username: username)
     }
 
     func save(_ password: String, profileID: UUID, username: String) throws {
         if rejectWrites { throw KeychainError(status: errSecInteractionNotAllowed) }
+        writes += 1
         store.save(password, profileID: profileID, username: username)
     }
 

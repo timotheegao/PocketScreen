@@ -317,7 +317,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             ignoresCurrentContacts = true
             return
         }
+        let wasSensitive = fillingPassword
         onInteraction()
+        if wasSensitive { ignoresCurrentContacts = true }
         guard !ignoresCurrentContacts else { return }
         if touchesInOrder.contains(where: { ($0.type == .indirectPointer) != (touch.type == .indirectPointer) }) {
             suspendInput()
@@ -592,6 +594,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     private func updateHover(at point: CGPoint, active: Bool) {
         guard ready, touchesInOrder.isEmpty, !mouseScrolling else { return }
+        if fillingPassword { onInteraction(); return }
         let wasHovering = hovering
         hovering = active && viewportTransform.frame.contains(point)
         guard hovering else {
@@ -612,7 +615,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         recognizer.setTranslation(.zero, in: self)
         switch recognizer.state {
         case .began:
+            let wasSensitive = fillingPassword
             onInteraction()
+            if wasSensitive { return }
             let ending = scroll.cancel()
             emit(ending)
             mouseScrolling = true

@@ -1,42 +1,244 @@
+import GameController
 import SwiftUI
 import UIKit
 
+enum RemoteFocus: Equatable { case none, hardware, software }
+
 struct RemoteKeyboardResponderView: UIViewRepresentable {
     let keyboard: RemoteKeyboard
-    let visible: Bool
-    let onInput: () -> Void
+    let focus: RemoteFocus
+    let generation: UInt64
+    let epoch: UInt64
+    let onWindow: (Bool) -> Void
+    let onInput: () -> Bool
 
-    func makeUIView(context: Context) -> RemoteKeyField {
-        RemoteKeyField(keyboard: keyboard)
-    }
+    func makeUIView(context: Context) -> RemoteResponderHost { RemoteResponderHost(keyboard: keyboard) }
 
-    func updateUIView(_ view: RemoteKeyField, context: Context) {
+    func updateUIView(_ view: RemoteResponderHost, context: Context) {
+        view.onWindow = onWindow
         view.onInput = onInput
-        view.wantsFocus = visible
-        view.applyFocus()
+        view.reconcileFocus(focus, generation: generation, epoch: epoch)
     }
 
-    static func dismantleUIView(_ view: RemoteKeyField, coordinator: Void) {
-        view.wantsFocus = false
-        view.applyFocus()
+    static func dismantleUIView(_ view: RemoteResponderHost, coordinator: Void) {
+        view.detach()
+    }
+}
+
+final class RemoteResponderHost: UIView {
+    let hardware: HardwareKeyView
+    let software: RemoteKeyField
+    let keyboard: RemoteKeyboard
+    var onWindow: (Bool) -> Void = { _ in }
+    var onInput: () -> Bool = { true }
+    private var focus = RemoteFocus.none
+    private var generation: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private var retry: Task<Void, Never>?
+
+    init(keyboard: RemoteKeyboard) {
+        self.keyboard = keyboard
+        hardware = HardwareKeyView(keyboard: keyboard)
+        software = RemoteKeyField(keyboard: keyboard)
+        super.init(frame: .zero)
+        for child in [hardware as UIView, software] {
+            child.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            addSubview(child)
+        }
+        hardware.pressInput = { [weak self] in self?.onInput() ?? false }
+        software.pressInput = { [weak self] in self?.onInput() ?? false }
+        software.onInput = { [weak self] in _ = self?.onInput() }
+        accessibilityElementsHidden = true
+        NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)),
+                                               name: UIWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)),
+                                               name: UIWindow.didResignKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardDisconnected),
+                                               name: .GCKeyboardDidDisconnect, object: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportWindow()
+        applyFocus()
+    }
+
+    @objc private func windowChanged(_ notification: Notification) {
+        guard (notification.object as? UIWindow) === window else { return }
+        reportWindow()
+        applyFocus()
+    }
+
+    @objc private func keyboardDisconnected() { keyboard.releaseAll() }
+
+    private func reportWindow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            onWindow(window?.isKeyWindow == true)
+        }
+    }
+
+    func reconcileFocus(_ desired: RemoteFocus, generation: UInt64, epoch: UInt64) {
+        if self.generation != generation {
+            keyboard.abandonRetiredGeneration()
+        } else if self.epoch != epoch || (focus != desired && focus != .none) {
+            keyboard.releaseAll()
+        }
+        let changed = focus != desired || self.generation != generation || self.epoch != epoch
+        focus = desired
+        self.generation = generation
+        self.epoch = epoch
+        if changed { applyFocus() }
+    }
+
+    private func applyFocus() {
+        retry?.cancel()
+        if !applyOnce() {
+            retry = Task { [weak self] in
+                await Task.yield()
+                if !Task.isCancelled { _ = self?.applyOnce() }
+            }
+        }
+    }
+
+    private func applyOnce() -> Bool {
+        let desired = window?.isKeyWindow == true && window?.windowScene?.activationState == .foregroundActive
+            ? focus : .none
+        hardware.wantsFocus = desired == .hardware
+        software.wantsFocus = desired == .software
+        if !hardware.wantsFocus, hardware.isFirstResponder { _ = hardware.resignFirstResponder() }
+        if !software.wantsFocus, software.isFirstResponder { _ = software.resignFirstResponder() }
+        guard desired != .none, let window else { return true }
+        if let responder = firstResponder(in: window), responder !== hardware, responder !== software { return false }
+        if window.rootViewController?.presentedViewController?.isBeingDismissed == true { return false }
+        if desired == .hardware { return hardware.isFirstResponder || hardware.becomeFirstResponder() }
+        software.fitAccessory()
+        return software.isFirstResponder || software.becomeFirstResponder()
+    }
+
+    private func firstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        for child in view.subviews {
+            if let responder = firstResponder(in: child) { return responder }
+        }
+        return nil
+    }
+
+    func detach() {
+        NotificationCenter.default.removeObserver(self)
+        retry?.cancel()
+        focus = .none
+        _ = applyOnce()
+        keyboard.releaseAll()
+    }
+}
+
+@MainActor
+private final class PhysicalPresses {
+    let keyboard: RemoteKeyboard
+    private var captured: [UInt32] = []
+
+    init(_ keyboard: RemoteKeyboard) { self.keyboard = keyboard }
+
+    func began(_ presses: Set<UIPress>, acceptsText: Bool, permit: () -> Bool) -> Set<UIPress> {
+        var remaining = presses
+        let translated = presses.compactMap { press -> (UIPress, UIKey, UInt32)? in
+            guard let key = press.key else { return nil }
+            let usage = UInt32(key.keyCode.rawValue)
+            let symbol = key.characters.unicodeScalars.count > 1 && usage < 0x28 ? 0
+                : MacKeyMapping.symbol(usage: usage, characters: key.characters,
+                                       ignoringModifiers: key.charactersIgnoringModifiers, flags: key.modifierFlags)
+            guard symbol != 0 || (acceptsText && key.characters.unicodeScalars.count > 1) else { return nil }
+            let physical = symbol >= 0xff00 && symbol <= 0xffff
+            guard acceptsText || physical || !key.modifierFlags.intersection([.command, .control, .alternate]).isEmpty
+            else { return nil }
+            return (press, key, symbol)
+        }.sorted { RemoteKeyboard.isModifier($0.2) && !RemoteKeyboard.isModifier($1.2) }
+        for (press, key, symbol) in translated {
+            remaining.remove(press)
+            let usage = UInt32(key.keyCode.rawValue)
+            guard !captured.contains(usage), permit() else { continue }
+            captured.append(usage)
+            if symbol == 0 { keyboard.commit(key.characters) }
+            else { keyboard.hardwareDown(usage: usage, symbol: symbol, flags: key.modifierFlags) }
+        }
+        return remaining
+    }
+
+    func ended(_ presses: Set<UIPress>) -> Set<UIPress> {
+        var capturedPresses: [UInt32: UIPress] = [:]
+        for press in presses {
+            if let key = press.key { capturedPresses[UInt32(key.keyCode.rawValue)] = press }
+        }
+        var remaining = presses
+        for usage in captured.reversed() {
+            guard let press = capturedPresses[usage] else { continue }
+            remaining.remove(press)
+            keyboard.hardwareUp(usage: usage)
+            captured.removeAll { $0 == usage }
+        }
+        return remaining
+    }
+
+    func cancel() {
+        captured.removeAll()
+        keyboard.releaseAll()
+    }
+}
+
+final class HardwareKeyView: UIView {
+    private let keys: PhysicalPresses
+    var wantsFocus = false
+    var pressInput: () -> Bool = { true }
+    override var canBecomeFirstResponder: Bool { wantsFocus }
+
+    init(keyboard: RemoteKeyboard) {
+        keys = PhysicalPresses(keyboard)
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = keys.began(presses, acceptsText: true, permit: pressInput)
+        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = keys.ended(presses)
+        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = keys.ended(presses)
+        keys.cancel()
+        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        keys.cancel()
+        return super.resignFirstResponder()
     }
 }
 
 final class RemoteKeyField: UITextField, UITextFieldDelegate {
-    private struct HeldKey {
-        let symbol: UInt32
-        let modifiers: [UInt32]
-    }
-
     private let keyboard: RemoteKeyboard
+    private let keys: PhysicalPresses
     private var updatingComposition = false
-    private var pressed: [UIKeyboardHIDUsage: HeldKey] = [:]
-    private var pressOrder: [UIKeyboardHIDUsage] = []
     var onInput: () -> Void = {}
+    var pressInput: () -> Bool = { true }
     var wantsFocus = false
+    override var canBecomeFirstResponder: Bool { wantsFocus }
 
     init(keyboard: RemoteKeyboard) {
         self.keyboard = keyboard
+        keys = PhysicalPresses(keyboard)
         super.init(frame: .zero)
         delegate = self
         let accessory = RemoteInputAccessory(keyboard: keyboard) { [weak self] in self?.onInput() }
@@ -67,24 +269,14 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        applyFocus()
-    }
-
-    func applyFocus() {
-        guard let window else { return }
-        // UIKit can host a floating keyboard in a narrower window than the app.
-        // Once attached, its own layout pass determines the accessory width.
-        if let accessory = inputAccessoryView as? RemoteInputAccessory, accessory.window == nil {
+    func fitAccessory() {
+        if let window, let accessory = inputAccessoryView as? RemoteInputAccessory, accessory.window == nil {
             accessory.fit(width: window.bounds.width, insets: window.safeAreaInsets)
         }
-        if wantsFocus, !isFirstResponder { becomeFirstResponder() }
-        if !wantsFocus, isFirstResponder { _ = resignFirstResponder() }
     }
 
     override func resignFirstResponder() -> Bool {
-        for usage in pressOrder.reversed() { release(usage) }
+        keys.cancel()
         updatingComposition = true
         defer { updatingComposition = false }
         text = ""
@@ -98,9 +290,7 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
         guard wantsFocus, !updatingComposition, markedTextRange == nil, let text, !text.isEmpty else { return }
         self.text = ""
         onInput()
-        for scalar in text.unicodeScalars {
-            if let symbol = RemoteKeyboard.keysym(scalar) { keyboard.tap(symbol) }
-        }
+        keyboard.commit(text)
     }
 
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
@@ -139,91 +329,21 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        var remaining = presses
-        let keys = presses.compactMap { press -> (UIPress, UIKey, UInt32)? in
-            guard let key = press.key, let symbol = hardwareSymbol(key) else { return nil }
-            return (press, key, symbol)
-        }.sorted { Self.isModifier($0.2) && !Self.isModifier($1.2) }
-
-        for (press, key, symbol) in keys {
-            remaining.remove(press)
-            if pressed[key.keyCode] != nil { continue }
-            onInput()
-            let modifiers = Self.isModifier(symbol) ? [] : keyboard.consumeModifiers()
-            let produced = modifiers.contains(RemoteModifier.shift.keysym) ? RemoteKeyboard.shifted(symbol) : symbol
-            pressed[key.keyCode] = HeldKey(symbol: produced, modifiers: modifiers)
-            pressOrder.append(key.keyCode)
-            keyboard.transition(produced, down: true)
-        }
+        guard markedTextRange == nil else { super.pressesBegan(presses, with: event); return }
+        let remaining = keys.began(presses, acceptsText: textInputMode?.primaryLanguage?.hasPrefix("en") == true,
+                                   permit: pressInput)
         if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let remaining = end(presses)
+        let remaining = keys.ended(presses)
         if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let remaining = end(presses)
+        let remaining = keys.ended(presses)
+        keys.cancel()
         if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
-    }
-
-    private func end(_ presses: Set<UIPress>) -> Set<UIPress> {
-        let captured = presses.compactMap { press -> UIKeyboardHIDUsage? in
-            guard let usage = press.key?.keyCode, pressed[usage] != nil else { return nil }
-            return usage
-        }
-        for usage in pressOrder.reversed() where captured.contains(usage) { release(usage) }
-        return presses.filter { press in
-            guard let usage = press.key?.keyCode else { return true }
-            return !captured.contains(usage)
-        }
-    }
-
-    private func release(_ usage: UIKeyboardHIDUsage) {
-        guard let key = pressed.removeValue(forKey: usage) else { return }
-        pressOrder.removeAll { $0 == usage }
-        keyboard.transition(key.symbol, down: false)
-        keyboard.releaseModifiers(key.modifiers)
-    }
-
-    private static func isModifier(_ symbol: UInt32) -> Bool { (0xffe1...0xffee).contains(symbol) }
-
-    private func hardwareSymbol(_ key: UIKey) -> UInt32? {
-        switch key.keyCode {
-        case .keyboardLeftShift: return 0xffe1
-        case .keyboardRightShift: return 0xffe2
-        case .keyboardLeftControl: return 0xffe3
-        case .keyboardRightControl: return 0xffe4
-        case .keyboardLeftAlt: return 0xffe7
-        case .keyboardRightAlt: return 0xffe8
-        case .keyboardLeftGUI: return 0xffeb
-        case .keyboardRightGUI: return 0xffec
-        case .keyboardEscape: return 0xff1b
-        case .keyboardTab: return 0xff09
-        default: break
-        }
-        guard markedTextRange == nil else { return nil }
-        switch key.keyCode {
-        case .keyboardReturnOrEnter, .keypadEnter: return 0xff0d
-        case .keyboardDeleteOrBackspace: return 0xff08
-        case .keyboardDeleteForward: return 0xffff
-        case .keyboardLeftArrow: return 0xff51
-        case .keyboardUpArrow: return 0xff52
-        case .keyboardRightArrow: return 0xff53
-        case .keyboardDownArrow: return 0xff54
-        case .keyboardHome: return 0xff50
-        case .keyboardEnd: return 0xff57
-        case .keyboardPageUp: return 0xff55
-        case .keyboardPageDown: return 0xff56
-        default: break
-        }
-        let shortcut = !key.modifierFlags.intersection([.command, .control, .alternate]).isEmpty
-        let english = textInputMode?.primaryLanguage?.hasPrefix("en") == true
-        guard shortcut || english else { return nil }
-        let characters = shortcut ? key.charactersIgnoringModifiers : key.characters
-        guard characters.unicodeScalars.count == 1, let scalar = characters.unicodeScalars.first else { return nil }
-        return RemoteKeyboard.keysym(scalar)
     }
 }
 

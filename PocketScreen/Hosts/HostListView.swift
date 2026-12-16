@@ -104,14 +104,14 @@ struct HostListView: View {
             }) { sheet in
                 sheetContent(sheet)
             }
-            .fullScreenCover(item: $model.remote, onDismiss: { model.closeRemote() }) { profile in
-                RemoteDesktopScreen(client: model.session, profile: profile, credentials: model.credentials,
-                                    fixture: model.session as? RecordingMockSessionClient,
-                                    saveModes: { try model.saveModes(for: profile.id, performance: $0, sizing: $1) },
+            .fullScreenCover(item: $model.activeRun, onDismiss: { model.closeRemote() }) { run in
+                RemoteDesktopScreen(client: model.session, profile: run.request, credentials: model.credentials,
+                                    fixture: model.session as? RecordingMockSessionClient, run: run,
+                                    savePreferences: { try model.savePreferences(for: run.request.id, $0) },
                                     close: model.closeRemote)
             }
             .alert(model.connectionIssue?.title ?? String(localized: "Couldn’t Complete the Action"), isPresented: Binding(
-                get: { model.error != nil || model.connectionIssue != nil }, set: { if !$0 { model.dismissError() } }
+                get: { model.activeRun == nil && (model.error != nil || model.connectionIssue != nil) }, set: { if !$0 { model.dismissError() } }
             )) {
                 if model.connectionIssue?.offersSettings == true {
                     Button(String(localized: "Open Settings"), action: openSettings)
@@ -128,12 +128,12 @@ struct HostListView: View {
                     Button(String(localized: "Remove and Forget Password"), role: .destructive) { model.forget(profile) }
                 }
             }
-            .onChange(of: scenePhase, initial: true) { _, phase in
-                if phase == .active {
-                    model.discovery.start()
-                } else if phase == .background {
+            .onChange(of: shouldDiscover, initial: true) { _, visible in
+                if visible { model.discovery.start() } else { model.discovery.stop() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
                     connectAfterDismiss = nil
-                    model.discovery.stop()
                     if model.connectingName != nil { model.cancelConnection() }
                 }
             }
@@ -213,6 +213,11 @@ struct HostListView: View {
             }
             .presentationDetents([.medium, .large])
         }
+    }
+
+    private var shouldDiscover: Bool {
+        scenePhase == .active && model.activeRun == nil && model.connectingName == nil
+            && !model.path.current.isCellularOnly
     }
 
     @ViewBuilder private var discoveryRows: some View {

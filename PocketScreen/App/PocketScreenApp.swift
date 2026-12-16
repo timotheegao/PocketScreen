@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 
 @main
@@ -48,10 +49,12 @@ final class PocketScreenModel {
     let session: any RemoteSessionClient
     var connectingName: String?
     var remote: MacProfile?
+    var activeRun: RemoteSessionRun?
+    let path: any NetworkPathProviding
     var error: String?
     private(set) var connectionIssue: ConnectionIssue?
-    private var connection: Task<Void, Never>?
-    private var connectionID = UUID()
+    @ObservationIgnored private var connection: Task<Void, Never>?
+    @ObservationIgnored private var connectionID = UUID()
 
     init(fixture: String?, credentialStore: (any CredentialStoring)? = nil, fixtureFailure: SessionError? = nil) {
         if fixture == "hosts" || fixture == "desktop" || fixture == "empty" {
@@ -74,12 +77,15 @@ final class PocketScreenModel {
                 BonjourServiceIdentity(name: String(localized: "Living Room Mac"), type: "_rfb._tcp", domain: "local.")
             ])
             let failure = fixtureFailure ?? (ProcessInfo.processInfo.arguments.contains("-timeout-fixture") ? .timeout : nil)
+            path = FixturePathSource()
             session = RecordingMockSessionClient(connectionFailure: failure)
         } else {
             profiles = MacProfileStore()
             discovery = BonjourDiscoveryService()
             credentials = credentialStore ?? KeychainCredentialStore()
-            session = RootshellSessionClient()
+            let source = NetworkPathSource()
+            path = source
+            session = RootshellSessionClient(routes: RouteOrchestrator(path: { source.current }))
         }
     }
 
@@ -106,10 +112,15 @@ final class PocketScreenModel {
             do {
                 try Task.checkCancellation()
                 guard connectionID == id else { return }
+                var submittedDigest: SHA256.Digest?
                 try await session.connect(to: request) {
-                    if let password, !password.isEmpty { return password }
+                    if let password, !password.isEmpty {
+                        if rememberPassword { submittedDigest = RemoteSessionRun.passwordDigest(password) }
+                        return password
+                    }
                     if profile.rememberPassword,
                        let secret = try self.credentials.password(profileID: profile.id, username: profile.username) {
+                        submittedDigest = RemoteSessionRun.passwordDigest(secret)
                         return secret
                     }
                     throw SessionError.missingPassword
@@ -118,29 +129,32 @@ final class PocketScreenModel {
                 var connected = profile
                 connected.lastConnectedAt = Date()
                 connected.lastRouteKind = session.diagnostics?.endpoint.kind
-                if var saved = profiles.profiles.first(where: { $0.id == profile.id }) {
-                    saved.lastConnectedAt = connected.lastConnectedAt
-                    saved.lastRouteKind = connected.lastRouteKind
-                    if rememberPassword, let password, !password.isEmpty, saved.username == profile.username {
-                        saved.rememberPassword = true
-                        do {
-                            try archive(saved, newPassword: password)
-                            connected.rememberPassword = true
-                        } catch {
-                            self.error = String(localized: "Connected, but the password couldn’t be saved. Check Keychain and try again.")
-                        }
-                    } else {
-                        do { try profiles.save(saved) }
-                        catch { self.error = String(localized: "Couldn’t update the last connection.") }
+                let entered = password.flatMap { $0.isEmpty ? nil : $0 }
+                var usesSaved = entered == nil && profile.rememberPassword
+                var notice: String?
+                do {
+                    if try commitSuccess(connected, remembered: rememberPassword ? entered : nil) {
+                        connected.rememberPassword = true
+                        usesSaved = true
                     }
+                } catch {
+                    notice = rememberPassword
+                        ? String(localized: "Connected, but the password couldn’t be saved. Check Keychain and try again.")
+                        : String(localized: "Couldn’t update the last connection.")
                 }
+                request.rememberPassword = connected.rememberPassword
+                let run = makeRun(request: request, temporary: usesSaved ? nil : entered,
+                                  usesSaved: usesSaved, digest: usesSaved ? submittedDigest : nil)
+                run.error = notice
+                error = notice
                 remote = connected
+                activeRun = run
             } catch is CancellationError {
                 return
             } catch {
                 guard connectionID == id else { return }
                 if let error = error as? KeychainError { self.error = error.errorDescription }
-                else { connectionIssue = ConnectionIssue(error as? SessionError ?? .handshakeFailed, profile: request) }
+                else { connectionIssue = ConnectionIssue(error as? SessionError ?? .handshakeFailed, profile: request, currentRoute: session.failedRoute) }
             }
         }
     }
@@ -159,15 +173,49 @@ final class PocketScreenModel {
     }
 
     func closeRemote() {
-        cancelConnection()
+        activeRun?.close()
+        activeRun = nil
         remote = nil
+        dismissError()
     }
 
-    func saveModes(for id: UUID, performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) throws {
-        guard var saved = profiles.profiles.first(where: { $0.id == id }) else { return }
-        saved.performanceMode = performance
-        saved.displaySizingMode = sizing
+    private func makeRun(request: MacProfile, temporary: String?, usesSaved: Bool,
+                         digest: SHA256.Digest?) -> RemoteSessionRun {
+        RemoteSessionRun(request: request, client: session, temporary: temporary, usesSavedPassword: usesSaved,
+                         authenticatedDigest: digest,
+                         isSaved: { [weak self] in self?.savedProfile(matching: $0) != nil },
+                         savedPassword: { [weak self] profile in
+            guard let self, self.savedProfile(matching: profile)?.rememberPassword == true else { return nil }
+            return try self.credentials.password(profileID: profile.id, username: profile.username)
+        }, commit: { [weak self] profile, remembered in
+            guard let self else { return false }
+            return try self.commitSuccess(profile, remembered: remembered)
+        })
+    }
+
+    private func savedProfile(matching request: MacProfile) -> MacProfile? {
+        profiles.profiles.first { $0.id == request.id && $0.username == request.username }
+    }
+
+    func savePreferences(for id: UUID, _ value: SessionPreferences) throws {
+        guard let run = activeRun, run.request.id == id else { return }
+        run.updatePreferences(value)
+        guard var saved = savedProfile(matching: run.request) else { return }
+        saved.sessionPreferences = value
         try profiles.save(saved)
+    }
+
+    private func commitSuccess(_ profile: MacProfile, remembered: String?) throws -> Bool {
+        guard var saved = savedProfile(matching: profile) else { return false }
+        saved.lastConnectedAt = Date()
+        saved.lastRouteKind = session.diagnostics?.endpoint.kind
+        if let remembered, !remembered.isEmpty {
+            saved.rememberPassword = true
+            try archive(saved, newPassword: remembered)
+            return true
+        }
+        try profiles.save(saved)
+        return false
     }
 
     func archive(_ profile: MacProfile, newPassword: String) throws {

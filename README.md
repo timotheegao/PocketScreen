@@ -5,9 +5,11 @@
 PocketScreen is a native iPhone and iPad client for macOS Screen Sharing. It connects to the service built into your Mac, so there is no Mac app or agent to install.
 
 - **Two rendering modes.** High Performance requests up to 60 fps over HEVC/UDP on supported Macs. Standard uses the RFB framebuffer over TCP and is available as a fallback for lock screens and impaired media connections.
-- **Local network and Tailscale.** Discover Macs with Bonjour, enter an address manually, or save both local and Tailscale addresses for a Mac. Automatic mode tries the local route first and can fall back before authentication.
+- **Local network and Tailscale.** Discover Macs with Bonjour, enter an address manually, or save both local and Tailscale addresses for a Mac. Automatic mode gives the local route a short head start before probing Tailscale. Sign-in happens once on the selected route.
 - **Native controls.** Switch between trackpad and direct touch, use keyboard shortcuts, and fit a remote desktop to an iPad window with Match Client when the Mac supports it. The interface is available in English and Simplified Chinese.
-- **Local credentials.** PocketScreen can remember your Mac password in the device's Keychain.
+- **Mac audio and bitrate.** Turn audio on from the toolbar in High Performance with Match Window. Automatic bitrate uses Data Saver on Tailscale or a metered connection. Choose Full or Data Saver in Display & Connection.
+- **Clipboard and keyboard.** Use the system Paste control to send text or one still image, or get the Mac clipboard manually. Automatic receiving is optional and works while viewing an active Mac desktop. A hardware keyboard works directly on the desktop, and the onscreen keyboard offers five shortcut groups.
+- **Local credentials.** PocketScreen can remember your Mac password in the device's Keychain. On a supported encrypted connection, use Face ID, Touch ID, or your device passcode before sending a saved password to a recognized Mac lock screen.
 
 ## Requirements
 
@@ -20,7 +22,7 @@ PocketScreen is a native iPhone and iPad client for macOS Screen Sharing. It con
 1. On the Mac, open **System Settings → General → Sharing**, turn off **Remote Management** if enabled, and turn on **Screen Sharing**. Open its details and choose which Mac accounts can connect. [Apple's setup guide](https://support.apple.com/en-us/guide/mac-help/mh11848/mac)
 2. On the same Wi-Fi or LAN, allow PocketScreen to access the local network and choose your Mac under **Local Discovery**. You can also add a LAN address manually. Screen Sharing uses TCP port 5900 by default.
 3. To connect over Tailscale, join the same tailnet on both devices and enter the Mac's Tailscale IP or MagicDNS name. The tailnet must allow traffic to the Mac. [MagicDNS documentation](https://tailscale.com/docs/features/magicdns)
-4. Sign in with an allowed Mac account. To unlock a locked screen, use the toolbar's **Unlock** controls to wake the screen, focus the Mac password field, fill it, and send Return.
+4. Sign in with an allowed Mac account. Use **Unlock** for separate wake, password fill, and Return controls when the lock screen needs manual input. If the connection drops, use **Reconnect** on the desktop page.
 
 ## Build and test
 

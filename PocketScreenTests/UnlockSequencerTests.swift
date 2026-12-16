@@ -44,12 +44,13 @@ struct UnlockSequencerTests {
         #expect(client.events == ["down:61", "up:61"])
     }
 
-    @Test func stickyModifiersReleaseInReverseOrderAndMapOptionToMeta() {
+    @Test func stickyModifiersReleaseInReverseOrderAndMapOptionToMeta() async {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let keyboard = RemoteKeyboard(client: client)
         keyboard.toggle(.option)
         keyboard.toggle(.command)
         keyboard.tap(0xff09)
+        await keyboard.waitForIdle()
         #expect(client.events == ["down:ffe7", "down:ffeb", "down:ff09", "up:ff09", "up:ffeb", "up:ffe7"])
         #expect(keyboard.armed.isEmpty)
     }
@@ -86,7 +87,7 @@ struct UnlockSequencerTests {
         #expect(client.events.count == count)
     }
 
-    @Test func committedSymbolsAndAccessoryShiftUseProducedKeysyms() {
+    @Test func committedSymbolsAndAccessoryShiftUseProducedKeysyms() async {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let keyboard = RemoteKeyboard(client: client)
         let field = RemoteKeyField(keyboard: keyboard)
@@ -101,9 +102,11 @@ struct UnlockSequencerTests {
         #expect(client.events == expected)
         keyboard.toggle(.shift)
         field.insertText("a")
+        await keyboard.waitForIdle()
         #expect(Array(client.events.suffix(4)) == ["down:ffe1", "down:41", "up:41", "up:ffe1"])
         keyboard.toggle(.shift)
         field.insertText("1")
+        await keyboard.waitForIdle()
         #expect(Array(client.events.suffix(4)) == ["down:ffe1", "down:21", "up:21", "up:ffe1"])
         field.deleteBackward()
         _ = field.textFieldShouldReturn(field)

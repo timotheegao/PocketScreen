@@ -34,6 +34,9 @@ struct ConnectionIssue: Equatable {
         case .permissionDenied:
             title = String(localized: "Local Network Access Is Off")
             suggestion = String(localized: "Allow PocketScreen to access your local network in Settings, then reconnect to your Mac on the same Wi-Fi.")
+        case .wifiOrAddressRequired:
+            title = String(localized: "Mac Unreachable")
+            suggestion = error.errorDescription ?? ""
         case .noRoute:
             title = String(localized: "Mac Address Required")
             suggestion = String(localized: "Edit this Mac and choose a nearby device or enter an address.")

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import QuartzCore
 import RFBProtocol
 import rootshellVNC
@@ -87,6 +88,32 @@ enum DesktopEvidence: @unchecked Sendable {
             guard let first = surfaces.first else { return nil }
             self = .video(first.pixelBuffer)
         case nil: return nil
+        }
+    }
+
+    private static let signatureContext = CIContext(options: [.cacheIntermediates: false])
+
+    func luminanceSignature() -> [UInt8] {
+        let image: CIImage = switch self {
+        case .image(let image): CIImage(cgImage: image)
+        case .video(let buffer): CIImage(cvPixelBuffer: buffer)
+        }
+        let bounds = image.extent
+        guard !bounds.isEmpty else { return [] }
+        let width = 20
+        let height = 12
+        let sample = image.transformed(by: .init(translationX: -bounds.minX, y: -bounds.minY))
+            .transformed(by: .init(scaleX: CGFloat(width) / bounds.width, y: CGFloat(height) / bounds.height))
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { buffer in
+            guard let address = buffer.baseAddress else { return }
+            Self.signatureContext.render(sample, toBitmap: address, rowBytes: width * 4,
+                                         bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                                         format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
+        return stride(from: 0, to: pixels.count, by: 4).map {
+            let average = (Int(pixels[$0]) + Int(pixels[$0 + 1]) * 2 + Int(pixels[$0 + 2])) / 4
+            return UInt8(average / 8)
         }
     }
 

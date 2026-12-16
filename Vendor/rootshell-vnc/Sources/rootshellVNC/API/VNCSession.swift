@@ -952,6 +952,16 @@ public final class VNCSession {
     @ObservationIgnored
     private var viewerClipboardRequestID = AppleClipboardRequestID.viewerBit
 
+    public enum AppleClipboardEvent: Sendable {
+        case requestStarted(UInt32, changeNotice: Bool, localUploadPending: Bool)
+        case reply(UInt32, VNCClipboardContent?)
+        case requestFailed(UInt32)
+    }
+
+    @ObservationIgnored public var onAppleClipboardEvent: ((AppleClipboardEvent) -> Void)?
+
+    public func requestTaggedAppleClipboard() -> UInt32? { requestAppleClipboard() }
+
     enum ClipboardEvent {
         case content(VNCClipboardContent)
         case key(down: Bool, keysym: UInt32)
@@ -963,6 +973,13 @@ public final class VNCSession {
 
     private func notifyClipboardObservers(_ event: ClipboardEvent) {
         for observer in serverClipboardObservers.values { observer(event) }
+        switch event {
+        case .requestStarted(let id, let notice, let uploading):
+            onAppleClipboardEvent?(.requestStarted(id, changeNotice: notice, localUploadPending: uploading))
+        case .reply(let id, let content): onAppleClipboardEvent?(.reply(id, content))
+        case .requestFailed(let id): onAppleClipboardEvent?(.requestFailed(id))
+        default: break
+        }
     }
     @ObservationIgnored
     private var connectionStateObservers: [UUID: (VNCConnectionState) -> Void] = [:]
@@ -1082,6 +1099,29 @@ public final class VNCSession {
     private var secondaryBandCoalescer: BandFrameCoalescer?
     @ObservationIgnored
     private var remoteAudioPlayer: AppleRemoteAudioPlayer?
+
+    public enum RemoteAudioPhase: Sendable, Equatable {
+        case idle, muted, buffering, running, unavailable
+    }
+
+    public private(set) var remoteAudioPhase: RemoteAudioPhase = .idle
+    @ObservationIgnored private var remoteAudioAllowed = true
+    @ObservationIgnored private var hostGatesRemoteAudio = false
+    @ObservationIgnored private var dialRevision: UInt64 = 0
+
+    public func setRemoteAudioPlaybackAllowed(_ allowed: Bool) {
+        hostGatesRemoteAudio = true
+        guard remoteAudioAllowed != allowed else { return }
+        remoteAudioAllowed = allowed
+        remoteAudioPlayer?.setPlaybackAllowed(allowed)
+        if remoteAudioPlayer != nil { remoteAudioPhase = allowed ? .buffering : .muted }
+    }
+
+    private func stopRemoteAudio() {
+        remoteAudioPlayer?.stop()
+        remoteAudioPlayer = nil
+        remoteAudioPhase = .idle
+    }
     @ObservationIgnored
     private var appleMediaPlaybackSynchronizer: AppleMediaPlaybackSynchronizer?
     @ObservationIgnored
@@ -1476,8 +1516,7 @@ public final class VNCSession {
         secondaryVideoBandRenderer.reset()
         diagnostics.reset()
         diagnostics.connectionStartTime = Date()
-        remoteAudioPlayer?.stop()
-        remoteAudioPlayer = nil
+        stopRemoteAudio()
         appleMediaPlaybackSynchronizer = nil
 
         if configuration.enableProtocolTrace {
@@ -1539,6 +1578,7 @@ public final class VNCSession {
     /// Cancels all active tasks, closes the transport, and resets the session
     /// state. Safe to call even when not connected.
     public func disconnect() {
+        dialRevision &+= 1
         guard connectionState != .idle && connectionState != .disconnected else { return }
 
         intentionallyDisconnected = true
@@ -1599,8 +1639,7 @@ public final class VNCSession {
         videoStreamManager = nil
         secondaryVideoStreamManager?.stopStream()
         secondaryVideoStreamManager = nil
-        remoteAudioPlayer?.stop()
-        remoteAudioPlayer = nil
+        stopRemoteAudio()
         appleMediaPlaybackSynchronizer = nil
 
         connectionPhaseDescription = nil
@@ -2209,11 +2248,13 @@ public final class VNCSession {
     /// ExtendedClipboard caps arrive after ServerInit, so this runs again
     /// when the transport reports them.
     private func refreshClipboardCapabilities(from transport: TransportSession) async {
-        supportsRemoteClipboardRequest =
-            await transport.supportsRemoteClipboardRequest
-        supportsRemoteSharedClipboardControl =
-            await transport.supportsRemoteSharedClipboardControl
-        clipboardContentSupport = await transport.clipboardContentSupport
+        let request = await transport.supportsRemoteClipboardRequest
+        let control = await transport.supportsRemoteSharedClipboardControl
+        let content = await transport.clipboardContentSupport
+        guard transportSession === transport else { return }
+        supportsRemoteClipboardRequest = request
+        supportsRemoteSharedClipboardControl = control
+        clipboardContentSupport = content
         for observer in Array(clipboardCapabilityObservers.values) {
             observer()
         }
@@ -3135,8 +3176,7 @@ public final class VNCSession {
         videoStreamManager = nil
         secondaryVideoStreamManager?.stopStream()
         secondaryVideoStreamManager = nil
-        remoteAudioPlayer?.stop()
-        remoteAudioPlayer = nil
+        stopRemoteAudio()
         appleMediaPlaybackSynchronizer = nil
     }
 
@@ -3785,9 +3825,11 @@ public final class VNCSession {
     }
 
     private func establishTransport(credentials: VNCCredentials) async throws {
+        let revision = dialRevision
         let serverKey = "\(credentials.host):\(credentials.port)"
         await Self.transportRetirementRegistry.waitForPendingRetirement(serverKey: serverKey)
         try Task.checkCancellation()
+        guard !intentionallyDisconnected, dialRevision == revision else { throw CancellationError() }
         transportServerKey = serverKey
         // A custom transport is built fresh here for every attempt: the
         // reconnect loop lands on this path per retry, and the provider
@@ -3797,6 +3839,10 @@ public final class VNCSession {
             customConnection = try await provider(credentials.host, credentials.port)
         } else {
             customConnection = nil
+        }
+        guard !Task.isCancelled, !intentionallyDisconnected, dialRevision == revision else {
+            await customConnection?.close()
+            throw CancellationError()
         }
         // Read the pointer choice once, here, and publish the same value the
         // transport negotiates from. The configuration is mutable while a
@@ -3841,6 +3887,10 @@ public final class VNCSession {
         await transport.setFramebufferUpdateSink { [weak transport, weak pipeline] rects in
             guard let transport, let pipeline else { return false }
             return pipeline.enqueueDirect(rects, from: transport)
+        }
+        guard !Task.isCancelled, !intentionallyDisconnected, dialRevision == revision, transportSession === transport else {
+            await transport.disconnect()
+            throw CancellationError()
         }
         startEventProcessing(transport: transport)
         try await transport.connectReportingAppleClipboardReplies()
@@ -4525,6 +4575,7 @@ public final class VNCSession {
 
     private func startVideoStream(offer: AppleMediaStreamOffer) async {
         let originatingTransport = transportSession
+        if hostGatesRemoteAudio { setRemoteAudioPlaybackAllowed(false) }
         // Retire any active coalescers before resetting renderers and awaiting
         // transport metadata so an old frame cannot acquire the new resetEpoch.
         invalidateVideoBandCoalescers()
@@ -4548,15 +4599,31 @@ public final class VNCSession {
                     }
                 }
                 do {
-                    remoteAudioPlayer = try AppleRemoteAudioPlayer(
-                        playbackTimingSink: timingSink)
+                    let player = try AppleRemoteAudioPlayer(playbackTimingSink: timingSink)
+                    player.setPlaybackAllowed(remoteAudioAllowed)
+                    remoteAudioPlayer = player
+                    remoteAudioPhase = remoteAudioAllowed ? .buffering : .muted
+                    player.setPhaseHandler { [weak self, weak player] phase in
+                        let revision = player?.playbackGateRevision
+                        Task { @MainActor in
+                            guard let self, let player, self.remoteAudioPlayer === player,
+                                  revision == player.playbackGateRevision,
+                                  self.remoteAudioAllowed == (phase != .muted) else { return }
+                            self.remoteAudioPhase = switch phase {
+                            case .muted: .muted
+                            case .buffering: .buffering
+                            case .running: .running
+                            case .unavailable: .unavailable
+                            }
+                        }
+                    }
                 } catch {
-                        logger.error("Could not initialize remote audio: \(error.localizedDescription)")
+                        remoteAudioPhase = .unavailable
+                    logger.error("Could not initialize remote audio: \(error.localizedDescription)")
                 }
             }
         } else {
-            remoteAudioPlayer?.stop()
-            remoteAudioPlayer = nil
+            stopRemoteAudio()
             appleMediaPlaybackSynchronizer = nil
         }
 

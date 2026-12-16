@@ -128,7 +128,7 @@ final class PocketScreenUITests: XCTestCase {
         let resolution = app.descendants(matching: .any)["details.resolution"].firstMatch
         XCTAssertEqual(resolution.value as? String, "1280 × 832")
         XCTAssertEqual(detailValue("picture", in: app), copy("高性能视频流（HEVC）", "High-Performance Video (HEVC)"))
-        XCTAssertEqual(detailValue("route", in: app), copy("局域网 Wi-Fi 直连", "Direct Wi-Fi"))
+        XCTAssertEqual(detailValue("route", in: app), copy("局域网直连", "Direct Connection"))
         XCTAssertEqual(detailValue("login", in: app), copy("Apple 登录加密（类型 33）", "Apple Encryption (Type 33)"))
         attachScreenshot("After Details")
         let technical = app.buttons["details.technical"]
@@ -162,7 +162,7 @@ final class PocketScreenUITests: XCTestCase {
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
         app.buttons["remote.status"].tap()
-        XCTAssertTrue(app.buttons["details.fit"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars[copy("画面与连接", "Display & Connection")].waitForExistence(timeout: 5))
         app.buttons[copy("完成", "Done")].tap()
         let events = app.staticTexts["fixture.events"]
         let captured = events.label
@@ -212,11 +212,9 @@ final class PocketScreenUITests: XCTestCase {
                 host.tap()
                 host.typeText("mac")
             }
-            let username = app.textFields["editor.username"]
-            username.tap()
-            username.typeText("fixture")
+            enter("fixture\n", into: app.textFields["editor.username"])
             let password = app.secureTextFields["editor.password"]
-            password.tap()
+            assertFocus(password)
             password.typeText("fixture")
             app.buttons["editor.submit"].tap()
             XCTAssertTrue(app.otherElements["remote.canvas"].waitForExistence(timeout: 5))
@@ -271,7 +269,7 @@ final class PocketScreenUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         sendReturn.tap()
         waitForEvent("return down:ff0d up:ff0d", in: app)
-        XCTAssertNotNil(eventLog(app).range(of: #"wake pointer:1:[^ ]+ pointer:0:[^ ]+ fill down:41 up:41 down:21 up:21 return down:ff0d up:ff0d"#,
+        XCTAssertNotNil(eventLog(app).range(of: #"wake pointer:1:[^ ]+ pointer:0:[^ ]+ auth fill down:41 up:41 down:21 up:21 return down:ff0d up:ff0d"#,
                                             options: .regularExpression), eventLog(app))
         attachScreenshot("Unlock")
     }
@@ -464,10 +462,12 @@ final class PocketScreenUITests: XCTestCase {
         canvas.tap(withNumberOfTaps: 1, numberOfTouches: 2)
         waitForEvent("pointer:4:", in: app)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
-        app.buttons["remote.keyboard"].tap()
-        XCTAssertTrue(app.buttons["key.ff09"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["key.ff09"].exists)
         app.typeKey("a", modifierFlags: [])
         waitForEvent("down:61 up:61", in: app)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        app.buttons["remote.keyboard"].tap()
+        XCTAssertTrue(app.buttons["key.ff09"].waitForExistence(timeout: 5))
     }
 
     func testMatchedDesktopFillsWindowThroughRotationAndKeyboard() throws {
@@ -570,13 +570,14 @@ final class PocketScreenUITests: XCTestCase {
         }
         attachScreenshot("After Quick Tailscale")
         let save = app.switches["editor.quick.save"]
-        save.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertEqual(save.value as? String, "1")
+        turnOn(save)
         XCTAssertEqual(app.buttons["editor.submit"].label, copy("保存并连接", "Save & Connect"))
         XCTAssertTrue(app.navigationBars[copy("保存 Mac", "Save Mac")].exists)
         enter("studio-away.tailnet.invalid", into: app.textFields["editor.tailscale.host"])
-        enter("studio", into: app.textFields["editor.username"])
-        enter("fixture\n", into: app.secureTextFields["editor.password"])
+        enter("studio\n", into: app.textFields["editor.username"])
+        let password = app.secureTextFields["editor.password"]
+        assertFocus(password)
+        password.typeText("fixture\n")
         let lan = app.textFields["editor.lan.host"]
         reveal(lan, in: app)
         enter("studio-home.local\n", into: lan)
@@ -586,7 +587,7 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         status.tap()
         XCTAssertTrue(app.descendants(matching: .any)["details.route"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(detailValue("route", in: app), copy("局域网 Wi-Fi 直连", "Direct Wi-Fi"))
+        XCTAssertEqual(detailValue("route", in: app), copy("局域网直连", "Direct Connection"))
         app.buttons[copy("完成", "Done")].tap()
         disconnectFromToolbar(app)
 
@@ -638,8 +639,7 @@ final class PocketScreenUITests: XCTestCase {
                        copy("使用平时登录这台 Mac 的密码，以验证 macOS 屏幕共享连接。",
                             "Screen Sharing uses the password you normally enter to sign in to your Mac."))
         attachScreenshot("After Password")
-        remember.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertEqual(remember.value as? String, "1")
+        turnOn(remember)
         enter("fixture", into: field)
         connect.tap()
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
@@ -662,8 +662,104 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(app.buttons[copy("添加第一台 Mac", "Add Your First Mac")].waitForExistence(timeout: 5))
     }
 
+    func testMacAudioToggleAndBitrateSettings() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-audio-fixture", "muted"]
+        launch(app)
+        let audio = app.buttons["remote.audio"]
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
+        XCTAssertEqual(audio.label, copy("播放 Mac 音频", "Play Mac Audio"))
+        audio.tap()
+        XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))
+        audio.tap()
+        XCTAssertEqual(audio.value as? String, copy("已静音", "Muted"))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        attachScreenshot("Audio")
+        app.buttons["remote.status"].tap()
+        XCTAssertTrue(app.navigationBars[copy("画面与连接", "Display & Connection")].waitForExistence(timeout: 5))
+        let bitrate = app.buttons["details.bitrate"]
+        reveal(bitrate, in: app)
+        XCTAssertTrue(bitrate.exists)
+        attachScreenshot("Bitrate")
+    }
+
+    func testUnlockCardDismissalRemembersEpisode() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-lock-fixture", "reported", "-auth-fixture", "cancelled"]
+        launch(app)
+        let unlock = app.buttons["unlock.primary"]
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertEqual(unlock.label, copy("使用面容 ID 一键解锁", "Unlock with Face ID"))
+        XCTAssertFalse(eventLog(app).contains("auth"))
+        attachScreenshot("Locked")
+        unlock.tap()
+        waitForEvent("auth", in: app)
+        XCTAssertFalse(eventLog(app).contains("fill"))
+        app.buttons["unlock.dismiss"].tap()
+        XCTAssertFalse(unlock.exists)
+        app.buttons["remote.unlock"].tap()
+        XCTAssertTrue(app.buttons["unlock.wake"].exists)
+        app.buttons["remote.unlock"].tap()
+        XCTAssertFalse(unlock.exists)
+    }
+
+    func testDisconnectedDesktopOffersSamePageReconnect() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-disconnect-fixture", "recover"]
+        launch(app)
+        app.buttons[copy("更多操作", "More Actions")].tap()
+        let trigger = app.buttons["fixture.disconnect"]
+        XCTAssertTrue(trigger.waitForExistence(timeout: 5))
+        trigger.tap()
+        let reconnect = app.buttons["remote.reconnect"]
+        XCTAssertTrue(reconnect.waitForExistence(timeout: 5))
+        attachScreenshot("Disconnected")
+        reconnect.tap()
+        XCTAssertTrue(app.buttons["remote.keyboard"].waitForExistence(timeout: 5))
+        XCTAssertFalse(reconnect.exists)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
+
+    func testSystemPasteControlSendsOnlyAfterExplicitTap() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-clipboard-fixture", "verified"]
+        launch(app)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertFalse(eventLog(app).contains("clipboard:send"))
+        app.buttons[copy("更多操作", "More Actions")].tap()
+        app.buttons["fixture.prepareClipboard"].tap()
+        app.buttons["key.groups"].tap()
+        app.buttons["key.group.clipboard"].tap()
+        let paste = app.buttons["clipboard.paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        XCTAssertFalse(eventLog(app).contains("clipboard:send"))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        attachScreenshot("Clipboard")
+        paste.tap()
+        waitForEvent("clipboard:send down:ffeb down:76 up:76 up:ffeb", in: app)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
+    func testSuccessfulUnlockTapsRecognizedFieldOnceAndSendsOneReturn() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-lock-fixture", "reported", "-auth-fixture", "success"]
+        launch(app)
+        let primary = app.buttons["unlock.primary"]
+        XCTAssertTrue(primary.waitForExistence(timeout: 5))
+        XCTAssertFalse(eventLog(app).contains("auth"))
+        primary.tap()
+        waitForEvent("down:41 up:41 down:21 up:21 down:ff0d up:ff0d", in: app)
+        let events = eventLog(app)
+        XCTAssertNotNil(events.range(of: #"auth fill wake pointer:0:[^ ]+ pointer:1:[^ ]+ pointer:0:[^ ]+ down:41"#,
+                                     options: .regularExpression))
+        XCTAssertEqual(events.components(separatedBy: "down:ff0d").count, 2)
+        attachScreenshot("Unlock Verification")
+    }
+
     private var testLanguage: String {
-        ProcessInfo.processInfo.environment["POCKETSCREEN_TEST_LANGUAGE"] == "en" ? "en" : "zh-Hans"
+        let override = ProcessInfo.processInfo.environment["POCKETSCREEN_TEST_LANGUAGE"]
+        if let override, ["en", "zh-Hans"].contains(override) { return override }
+        return Locale.preferredLanguages.first?.hasPrefix("zh-Hans") == true ? "zh-Hans" : "en"
     }
 
     private func copy(_ chinese: String, _ english: String) -> String {
@@ -676,6 +772,19 @@ final class PocketScreenUITests: XCTestCase {
                                     "-AppleLocale", copy("zh_CN", "en_US")]
         }
         app.launch()
+    }
+
+    private func assertFocus(_ field: XCUIElement) {
+        let focus = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [focus], timeout: 5), .completed)
+    }
+
+    private func turnOn(_ toggle: XCUIElement) {
+        for x in [0.97, 0.93, 0.88, 0.5] {
+            if toggle.value as? String == "1" { return }
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
+        }
+        XCTAssertEqual(toggle.value as? String, "1")
     }
 
     private func enter(_ value: String, into field: XCUIElement) {
@@ -759,7 +868,9 @@ final class PocketScreenUITests: XCTestCase {
 
     private func attachScreenshot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        let orientation = XCUIDevice.shared.orientation.isLandscape ? "landscape" : "portrait"
+        attachment.name = "\(device)-\(testLanguage)-\(orientation)-\(name)"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

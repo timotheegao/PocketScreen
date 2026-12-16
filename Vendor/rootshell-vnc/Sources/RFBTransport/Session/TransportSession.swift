@@ -1114,6 +1114,7 @@ public actor TransportSession {
 
         // Establish TCP
         try await tcp.connect()
+        try await checkDialCancellation()
         if let connectedPeer = await tcp.remoteEndpointHost() {
             appleMediaRemoteHost = Self.selectAppleMediaRemoteHost(
                 dialHost: dialHost,
@@ -1144,6 +1145,7 @@ public actor TransportSession {
         emitState()
         try await executeActions(actions)
 
+        try await checkDialCancellation()
         // Perform handshake
         try await performHandshake()
         handshakeComplete = true
@@ -2148,7 +2150,15 @@ public actor TransportSession {
         return suppressingCursorShapes(result, when: serverRendersCursor)
     }
 
+    private func checkDialCancellation() async throws {
+        if Task.isCancelled || disconnectRequested || isDisconnecting || terminalDisconnectHandled {
+            await tcp.close()
+            throw CancellationError()
+        }
+    }
+
     private func performAuthentication(_ securityType: SecurityType) async throws {
+        try await checkDialCancellation()
         let authenticator: Authenticator
 
         switch securityType {

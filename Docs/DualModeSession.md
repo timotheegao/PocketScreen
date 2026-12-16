@@ -5,12 +5,19 @@ PocketScreen 通过本地 Swift 包 `Vendor/rootshell-vnc` 引入 RFB 传输与�
 ## 连接、锁屏与恢复
 
 - `MacProfile.performanceMode` 默认 `.autoHighPerformance`，`displaySizingMode` 默认 `.matchClient`。加载旧档案时只给缺失的新字段补默认值，保留主机 UUID、路线、端口、账号、Keychain 关联及上次连接信息。
-- Auto 在 Apple 服务器上请求 adaptive、单显示器、60 fps，关闭远端音频。控制通道走 RFB TCP，成功的 High Performance 媒体协商使用 UDP。普通 RFB 对端可以直接提供 Standard 帧。显式 Standard 只提出 Standard 配置。Info.plist 开放 iPhone ProMotion 的高刷新率，视频帧率与触控采样率独立。
-- v0.1.52 在收到媒体 offer 时设置 `isHighPerformanceMode`。UDP 明确报告不可用时，上游先尝试低带宽 HEVC，再在没有近期解码输出时回落 Standard，每步都可能替换 TCP 连接。PocketScreen 在媒体启动失败回调或前台等待完整画面超过 14 秒时可直接切 Standard。Standard 握手成功后若在前台 14 秒仍无可用画面，会话以超时结束。连续出图后突然静止，或有新输入、解码提交、丢包恢复门控却持续 4 秒没有新画面时，会请求关键帧；随后 8 秒仍无画面则回落 Standard。静止桌面对单次关键帧请求的响应不会触发下一轮探测。真实断链结束当前会话。认证选择与路由预检仅发生在初始连接流程，受控重连沿用原端点和安全策略。
+- Auto 在 Apple 服务器上请求 adaptive、单显示器和 60 fps。匹配窗口时可通过顶栏控制本机音频播放，默认静音。控制通道走 RFB TCP，成功的 High Performance 媒体协商使用 UDP。普通 RFB 对端可以直接提供 Standard 帧。显式 Standard 只提出 Standard 配置。Info.plist 开放 iPhone ProMotion 的高刷新率，视频帧率与触控采样率独立。
+- v0.1.52 在收到媒体 offer 时设置 `isHighPerformanceMode`。UDP 明确报告不可用时，上游先尝试低带宽 HEVC，再在没有近期解码输出时回落 Standard，每步都可能替换 TCP 连接。PocketScreen 在媒体启动失败回调或前台等待完整画面超过 14 秒时可直接切 Standard。Standard 握手成功后若在前台 14 秒仍无可用画面，会话以超时结束。连续出图后突然静止，或有新输入、解码提交、丢包恢复门控却持续 4 秒没有新画面时，会请求关键帧；随后 8 秒仍无画面则回落 Standard。静止桌面对单次关键帧请求的响应不会触发下一轮探测。意外断线保留远程页和暗化模糊过渡画面。原页重连重新进行认证前选路，受控换流沿用原端点和安全策略。
 - 配置重连先释放旧输送通道上的手势、鼠标按钮和按键，最多给写入 200 ms，然后退休旧连接。传输已经损坏时无法保证旧服务器收到了最后的释放，客户端仍清除本地状态。会话保留最后一张完整画面，输入代次立即递增。新传输交付完整画面后恢复输入。前台替换握手超时为 18 秒。主动断开、认证失败及握手超时均结束本次连接。
-- Apple DisplayInfo2 标志可识别 LoginWindow 及其特殊锁屏会话。普通用户锁屏可以上报两个标志均为 false，底座还会在有限数量的完整画面上尝试识别密码提示。观察到锁屏就使用 Standard，并保留应用已有的唤醒、填入、发送回车三个独立动作。识别代码不会触发密码输入。
-- 上游回落后保持 Standard。PocketScreen 只为锁屏引起的回落保留每个逻辑会话一次的自动升级机会。获知登录状态变化、用户发送回车或有效视口变化后，在需要调整的情况下，延迟 650 ms 检查画面，必要时隔 2 秒再检查一次。仅在远端菜单栏可辨认或用户在连接详情确认已进入桌面时才调整。明确的 LoginWindow 标志优先。UDP 回落后的重新尝试需要用户明确切换配置或建立新会话。
+- Apple DisplayInfo2 标志可识别 LoginWindow 及其特殊锁屏会话。普通用户锁屏可以上报两个标志均为 false，底座还会在有限数量的完整画面上尝试识别密码提示。观察到锁屏就使用 Standard，并保留应用已有的唤醒、填入、发送回车三个独立动作。识别后提供一键解锁卡。用户点按并通过本机验证后，还需复核加密连接和密码框位置，才会逐键输入。
+- 上游回落后保持 Standard。PocketScreen 只为锁屏引起的回落保留每个逻辑会话一次的自动升级机会。获知登录状态变化、用户发送回车或有效视口变化后，在需要调整的情况下，延迟 650 ms 检查画面，必要时隔 2 秒再检查一次。仅在远端菜单栏可辨认或用户在连接详情确认已进入桌面时才调整。明确的 LoginWindow 标志优先。UDP 回落后可在画面与连接中选择「重试高性能模式」。
 - 全屏、自动隐藏菜单栏、未覆盖的系统语言及静态锁屏无法提供可靠的正向视觉证据。没有新协议事件或本地输入时，另一个人从 Mac 本地解锁也可能没有可观察的状态变化。这些情况下保持现有显示配置，可在连接详情确认已进入桌面。视觉识别是基于画面的启发式判断。
+
+## 码率、声音与剪贴板
+
+- 自动码率在 Tailscale 或按流量计费的路径上选择 Constrained，其余选择 Full。手动档位按主机保存，路径变化用于下次连接。画面与连接同时显示请求档位和当前视频档位。
+- 只有前台活跃页的高性能匹配窗口画面可播放 Mac 音频。拔出耳机后等待用户恢复。系统音频服务重置后，用户可重新连接以重建声音输出。
+- 通过系统粘贴控件可发送不超过 1 MiB 的文本或一张不超过 6 MiB、1600 万像素的静态图。Apple 剪贴板回读核对一致后才发出远端粘贴快捷键。自动接收仅在前台活跃桌面生效，获取的内容写入本机剪贴板。
+- 硬件键盘由独立的非文本响应者接收。用户打开屏幕键盘后，文本字段负责输入法。键位按持有者计数，组合键保持 75 ms，300 ms 内双击修饰键可锁定。
 
 ## 画面、显示尺寸与坐标
 
@@ -35,7 +42,7 @@ PocketScreen 通过本地 Swift 包 `Vendor/rootshell-vnc` 引入 RFB 传输与�
 
 | 接口 | 调用约定 |
 | --- | --- |
-| `setModes(performance:sizing:)` | 主线程调用，传入两项完整偏好。返回 false 表示会话忙或已断开。返回 true 表示请求已接受或当前配置已经满足。编辑器持久化单独使用 `MacProfileStore.save`。 |
+| `apply(_:)` | 主线程合并会话偏好。返回 false 表示当前不能应用配置，接受后由主机列表合并写盘。 |
 | `state`、`attemptGeneration`、`isInputReady` | `.reconnecting(toStandard:)` 期间保留界面。代次变化时取消拖动、密码填入、滚动惯性、键盘组合与旧计时器。仅对已就绪的当前代次发送输入。 |
 | `presentation`、`framebufferLayer`、`layoutFramebuffer(in:scale:)` | 读取低频路径和裁剪几何，宿主提供共享图层容器的局部 bounds 及设备 scale。 |
 | `scroll(at:delta:phase:momentum:movePointer:)` | 依次送直接滚动 began、changed、ended 或 cancelled。点位为局部帧缓冲像素，delta 为浮点滚动点数。began 默认支持先定位指针，同时打开 Apple 手势包络。惯性样本使用直接相位 .none，momentum 依次为 began、changed、ended。Session 保留点、16.16 和滚轮单位残余。普通 RFB 走独立的滚轮按钮按下和松开。 |

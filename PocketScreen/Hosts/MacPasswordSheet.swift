@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MacPasswordSheet: View {
     let profile: MacProfile
+    var allowsRemember = true
     let onConnect: (String, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -16,8 +17,10 @@ struct MacPasswordSheet: View {
                     SecureField(String(localized: "Mac Login Password"), text: $password)
                         .textContentType(.password)
                         .accessibilityIdentifier("password.field")
-                    Toggle(String(localized: "Remember Password"), isOn: $rememberPassword)
-                        .accessibilityIdentifier("password.remember")
+                    if allowsRemember {
+                        Toggle(String(localized: "Remember Password"), isOn: $rememberPassword)
+                            .accessibilityIdentifier("password.remember")
+                    }
                 } header: {
                     Text("\(profile.name) · \(profile.username)")
                 } footer: {

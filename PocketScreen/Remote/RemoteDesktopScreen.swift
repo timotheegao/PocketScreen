@@ -6,7 +6,33 @@ struct RemoteDesktopScreen: View {
     let credentials: any CredentialStoring
     let fixture: RecordingMockSessionClient?
     let close: () -> Void
-    let saveModes: (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void
+    let savePreferences: (SessionPreferences) throws -> Void
+    let run: RemoteSessionRun?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var authenticator: any BiometricAuthenticating
+    @State private var authenticationMethod = AuthenticationMethod.unavailable
+    @State private var unlockPhase = UnlockPhase.offered
+    @State private var unlockMessage: String?
+    @State private var dismissedEpisode: UInt64?
+    @State private var attached = false
+    @State private var keyWindow = false
+    @State private var inputEpoch: UInt64 = 0
+    @State private var showMore = false
+    @State private var showShortcuts = false
+    @State private var showReconnectPassword = false
+    @State private var modalTransition = false
+    @State private var pendingPassword: PendingPassword?
+    @State private var pendingSpotlight = false
+    @State private var preferenceError = false
+
+    @MainActor private final class PendingPassword {
+        let value: String
+        let remember: Bool
+        init(_ value: String, remember: Bool = false) {
+            self.value = value
+            self.remember = remember
+        }
+    }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var mode: InputMode
@@ -25,15 +51,20 @@ struct RemoteDesktopScreen: View {
     @State private var passwordAvailable = false
 
     init(client: any RemoteSessionClient, profile: MacProfile, credentials: any CredentialStoring,
-         fixture: RecordingMockSessionClient?,
-         saveModes: @escaping (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void = { _, _ in },
+         fixture: RecordingMockSessionClient?, run: RemoteSessionRun? = nil,
+         savePreferences: @escaping (SessionPreferences) throws -> Void = { _ in },
          close: @escaping () -> Void) {
         self.client = client
         self.profile = profile
         self.credentials = credentials
         self.fixture = fixture
         self.close = close
-        self.saveModes = saveModes
+        self.savePreferences = savePreferences
+        self.run = run
+        let authentication: any BiometricAuthenticating
+        if let fixture { authentication = FixtureBiometricAuthenticator(client: fixture) }
+        else { authentication = LocalBiometricAuthenticator() }
+        _authenticator = State(initialValue: authentication)
         _mode = State(initialValue: profile.preferredInputMode)
         _keyboard = State(initialValue: RemoteKeyboard(client: client))
     }
@@ -44,12 +75,21 @@ struct RemoteDesktopScreen: View {
             GeometryReader { available in
                 ZStack {
                     RemoteCanvasView(client: client, presentation: client.presentation, generation: client.attemptGeneration, mode: mode,
-                                     resetCounter: resetCounter, allowsInput: scenePhase == .active && client.isInputReady && !showDiagnostics && !showOneTime,
+                                     resetCounter: resetCounter, allowsInput: canvasInput,
                                      coveredBelow: keyboardVisible || unlockVisible, fillingPassword: fill != nil, onInteraction: cancelFill)
-                    if !client.isInputReady && client.state == .connected {
+                    if scenePhase == .active, !client.isInputReady, let backdrop = client.disconnectedBackdrop {
+                        Image(decorative: backdrop, scale: 1)
+                            .resizable().scaledToFill()
+                            .frame(width: available.size.width, height: available.size.height)
+                            .clipped().allowsHitTesting(false)
+                    }
+                    if scenePhase != .active {
+                        Color(red: 0.055, green: 0.065, blue: 0.09)
+                    }
+                    if !client.isInputReady && client.state == .connected && scenePhase == .active {
                         ProgressView(String(localized: "Waiting for Mac Desktop…")).tint(.white).foregroundStyle(.white)
                     }
-                    if client.state != .connected && !isSwitching {
+                    if client.state != .connected && !isSwitching && scenePhase == .active {
                         VStack(spacing: 14) {
                             Label(connectionIssue.title, systemImage: "bolt.horizontal.circle")
                                 .font(.headline)
@@ -57,7 +97,23 @@ struct RemoteDesktopScreen: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                            Button(String(localized: "Back to My Macs"), action: close).buttonStyle(.borderedProminent)
+                            if let run {
+                                if run.phase == .dialing {
+                                    ProgressView(String(localized: "Looking for a connection…"))
+                                } else {
+                                    Button(needsCredential ? String(localized: "Reenter Password") : String(localized: "Reconnect")) {
+                                        run.retry(.user)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityIdentifier("remote.reconnect")
+                                }
+                                if let error = run.error { Text(error).font(.footnote) }
+                            }
+                            if connectionIssue.offersSettings, let url = URL(string: UIApplication.openSettingsURLString) {
+                                Link("Open Settings", destination: url)
+                            }
+                            Button(String(localized: "Back to My Macs"), action: disconnect)
+                                .buttonStyle(.bordered).accessibilityIdentifier("remote.back")
                         }
                         .padding(24)
                         .frame(maxWidth: 340)
@@ -68,7 +124,13 @@ struct RemoteDesktopScreen: View {
                 .frame(width: available.size.width, height: available.size.height)
                 .clipped()
                 .overlay(alignment: .top) {
-                    if case .reconnecting(let standard) = client.state {
+                    if cardVisible {
+                        UnlockCard(method: authenticationMethod, phase: unlockPhase, message: unlockMessage,
+                                   unlock: { beginSavedFill(automatic: true) },
+                                   manual: { cancelFill(); keyboardVisible = false; unlockVisible = true; refreshInput() },
+                                   dismiss: { dismissedEpisode = client.lockSignal.episode; cancelFill() })
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    } else if case .reconnecting(let standard) = client.state {
                         ProgressView(standard ? String(localized: "Switching to Standard Quality") : String(localized: "Reconnecting"))
                             .font(.footnote)
                             .padding(.horizontal, 14)
@@ -79,8 +141,27 @@ struct RemoteDesktopScreen: View {
                     }
                 }
             }
+            if showShortcuts && !keyboardVisible && client.isInputReady {
+                KeyboardAccessoryBar(keyboard: keyboard) { cancelFill() }
+                    .frame(height: horizontalSizeClass == .regular ? 52 : 99)
+            }
             if unlockVisible && !keyboardVisible && client.isInputReady {
                 unlockPanel.fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if preferenceError && scenePhase == .active {
+                VStack {
+                    Text("Saved for this session only. Try saving again.").font(.footnote)
+                    Text("Your previous setting will still apply next time.").font(.caption)
+                    Button("Try Saving Again", action: persistPreferences)
+                }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            } else if let message = run?.error, client.isInputReady, scenePhase == .active {
+                Text(message).padding().background(.regularMaterial, in: Capsule())
+            } else if let message = keyboard.status, client.isInputReady, scenePhase == .active {
+                Text(message).font(.footnote).padding(10)
+                    .background(.regularMaterial, in: Capsule())
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -92,37 +173,92 @@ struct RemoteDesktopScreen: View {
             }
         }
         .background(Color(red: 0.055, green: 0.065, blue: 0.09).ignoresSafeArea())
-        .overlay(alignment: .topLeading) {
-            RemoteKeyboardResponderView(keyboard: keyboard, visible: keyboardVisible && client.isInputReady && scenePhase == .active,
-                                        onInput: cancelFill)
-                .frame(width: 1, height: 1).allowsHitTesting(false)
+        .background(alignment: .topLeading) {
+            RemoteKeyboardResponderView(keyboard: keyboard, focus: focus, generation: client.attemptGeneration,
+                                        epoch: inputEpoch, onWindow: updateWindow, onInput: pressInput)
+                .frame(width: 1, height: 1)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: cardVisible)
         .onAppear {
+            attached = true
+            run?.pageAttached = true
+            client.setPageAttached(true)
             client.setCanvasActive(scenePhase == .active)
+            run?.setScene(scenePhase)
+            attachClipboardKeyboard()
             refreshPasswordAvailability()
+            refreshInput()
         }
         .onChange(of: scenePhase) { _, phase in
             client.setCanvasActive(phase == .active)
+            run?.setScene(phase)
             if phase == .active { refreshPasswordAvailability() }
-            else { cancelSensitiveInput() }
+            else { cancelSensitiveInput(preservingAuthentication: phase == .inactive) }
+            refreshInput()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             client.setCanvasActive(false)
-            cancelSensitiveInput()
+            cancelSensitiveInput(preservingAuthentication: true)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in
-            cancelSensitiveInput()
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            client.clearBackdrop()
         }
         .onChange(of: client.state) { _, state in
             if state != .connected { cancelSensitiveInput() }
+            run?.sessionDidChange()
         }
-        .onChange(of: client.attemptGeneration) { _, _ in cancelSensitiveInput() }
-        .onDisappear(perform: cancelSensitiveInput)
-        .sheet(isPresented: $showDiagnostics) {
-            ConnectionDetailsView(client: client, profile: profile, saveModes: saveModes,
+        .onChange(of: client.isInputReady) { _, ready in
+            if !ready {
+                cancelSensitiveInput(preservingAuthentication: client.state == .connected
+                    && UIApplication.shared.applicationState != .background)
+            }
+            refreshInput()
+            run?.sessionDidChange()
+        }
+        .onChange(of: client.attemptGeneration) { _, _ in
+            keyboard.abandonRetiredGeneration()
+            cancelSensitiveInput()
+            refreshInput()
+        }
+        .onChange(of: client.lockSignal) { old, new in
+            if old.episode != new.episode || new.state == .checkingDesktop {
+                cancelSensitiveInput()
+                refreshPasswordAvailability()
+            }
+            if new.state == .desktop {
+                cancelFill()
+                unlockVisible = false
+                dismissedEpisode = nil
+                unlockMessage = nil
+                refreshInput()
+            }
+        }
+        .onChange(of: blockingPresentation) { _, _ in refreshInput() }
+        .onChange(of: run?.phase) { _, phase in
+            if phase == .awaitingCredential {
+                beginModal()
+                showReconnectPassword = true
+            }
+        }
+        .onDisappear {
+            attached = false
+            run?.pageAttached = false
+            client.setPageAttached(false)
+            client.clipboard.paste = {}
+            cancelSensitiveInput()
+        }
+        .sheet(isPresented: $showDiagnostics, onDismiss: finishModal) {
+            ConnectionDetailsView(client: client, profile: profile, savePreferences: savePreferences,
                                   fit: { resetCounter += 1; showDiagnostics = false }, disconnect: disconnect)
         }
-        .sheet(isPresented: $showOneTime, onDismiss: { oneTimePassword = "" }) { oneTimeSheet }
+        .sheet(isPresented: $showOneTime, onDismiss: finishOneTime) { oneTimeSheet }
+        .sheet(isPresented: $showReconnectPassword, onDismiss: finishReconnectPassword) {
+            MacPasswordSheet(profile: profile, allowsRemember: run?.canRemember == true) { password, remember in
+                pendingPassword = PendingPassword(password, remember: remember)
+                showReconnectPassword = false
+            }
+        }
+        .sheet(isPresented: $showMore, onDismiss: finishMore) { moreActions }
         .alert(String(localized: "Couldn’t Fill Password"), isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
         )) {
@@ -139,8 +275,11 @@ struct RemoteDesktopScreen: View {
     }
 
     private var connectionIssue: ConnectionIssue {
-        let error: SessionError = if case .failed(let error) = client.state { error } else { .disconnected }
-        return ConnectionIssue(error, profile: profile, currentRoute: client.diagnostics?.endpoint.kind)
+        let error: SessionError = run?.issue ?? {
+            if case .failed(let error) = client.state { return error }
+            return .disconnected
+        }()
+        return ConnectionIssue(error, profile: profile, currentRoute: client.failedRoute ?? client.diagnostics?.endpoint.kind)
     }
 
     private var isSwitching: Bool {
@@ -157,9 +296,8 @@ struct RemoteDesktopScreen: View {
         let narrowWindow = horizontalSizeClass == .compact && windowControlInsets.leading + windowControlInsets.trailing > 0
         return HStack(spacing: narrowWindow ? 3 : 5) {
             Button {
-                cancelFill()
+                beginModal()
                 showDiagnostics = true
-                keyboardVisible = false
             } label: {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
@@ -194,6 +332,13 @@ struct RemoteDesktopScreen: View {
             }
             Spacer(minLength: 0)
             if controlsVisible {
+                Button(action: audioAction) {
+                    Image(systemName: client.audioState.icon)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(audioButtonTitle)
+                .accessibilityValue(client.audioState.title)
+                .accessibilityIdentifier("remote.audio")
                 tool(mode.title, icon: mode.icon, id: "remote.mode", hint: mode.switchHint) {
                     cancelFill()
                     mode = mode == .trackpad ? .directTouch : .trackpad
@@ -211,16 +356,9 @@ struct RemoteDesktopScreen: View {
                     keyboard.clear()
                     unlockVisible.toggle()
                 }
-                Menu {
-                    Button(String(localized: "Spotlight ⌘Space"), systemImage: "magnifyingglass") {
-                        cancelFill()
-                        keyboard.spotlight()
-                    }
-                    Button(String(localized: "Fit to Screen"), systemImage: "arrow.down.right.and.arrow.up.left") {
-                        cancelFill()
-                        resetCounter += 1
-                    }
-                    Button(String(localized: "Disconnect"), systemImage: "xmark.circle", role: .destructive, action: disconnect)
+                Button {
+                    beginModal()
+                    showMore = true
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 34, height: 44).contentShape(Rectangle())
                 }
@@ -252,7 +390,9 @@ struct RemoteDesktopScreen: View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: icon).font(.system(size: 16, weight: .medium))
-                Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
+                if horizontalSizeClass == .regular {
+                    Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
+                }
             }
             .frame(minWidth: 43, minHeight: 44)
             .contentShape(Rectangle())
@@ -276,7 +416,7 @@ struct RemoteDesktopScreen: View {
                 }.accessibilityIdentifier("unlock.wake")
                 Button(fill != nil ? String(localized: "Filling…") : String(localized: "Fill Password"), systemImage: "lock.open") {
                     if passwordAvailable { beginSavedFill() }
-                    else { showOneTime = true }
+                    else { beginModal(); showOneTime = true }
                 }
                 .disabled(fill != nil)
                 .accessibilityIdentifier("unlock.fill")
@@ -313,10 +453,9 @@ struct RemoteDesktopScreen: View {
                 ToolbarItem(placement: .cancellationAction) { Button(String(localized: "Cancel")) { showOneTime = false } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "Fill")) {
-                        let secret = oneTimePassword
+                        pendingPassword = PendingPassword(oneTimePassword)
                         oneTimePassword = ""
                         showOneTime = false
-                        beginFill(secret)
                     }.disabled(oneTimePassword.isEmpty)
                 }
             }
@@ -324,58 +463,291 @@ struct RemoteDesktopScreen: View {
         .presentationDetents([.medium])
     }
 
-    private func refreshPasswordAvailability() {
-        passwordAvailable = profile.rememberPassword
-            && ((try? credentials.contains(profileID: profile.id, username: profile.username)) == true)
+    private var blockingPresentation: Bool {
+        showDiagnostics || showOneTime || showMore || showReconnectPassword || error != nil || modalTransition
     }
 
-    private func beginSavedFill() {
-        guard scenePhase == .active, client.state == .connected, fill == nil else { return }
-        do {
-            guard let secret = try credentials.password(profileID: profile.id, username: profile.username) else {
-                passwordAvailable = false
-                showOneTime = true
-                return
-            }
-            beginFill(secret)
-        } catch {
-            self.error = (error as? LocalizedError)?.errorDescription ?? String(localized: "Couldn’t read the saved password.")
+    private var canvasInput: Bool {
+        attached && keyWindow && scenePhase == .active && client.isInputReady && !blockingPresentation
+    }
+
+    private var focus: RemoteFocus {
+        guard canvasInput, fill == nil, !unlockVisible else { return .none }
+        return keyboardVisible ? .software : .hardware
+    }
+
+    private var cardVisible: Bool {
+        scenePhase == .active && attached && client.isInputReady && client.lockSignal.state == .locked
+            && passwordAvailable && dismissedEpisode != client.lockSignal.episode && !unlockVisible
+            && !showDiagnostics && !showMore && !showReconnectPassword
+    }
+
+    private var needsCredential: Bool { run?.issue == .authentication || run?.issue == .missingPassword }
+
+    private var audioButtonTitle: String {
+        if client.audioState == .needsResume || client.audioState == .interrupted {
+            return String(localized: "Resume Mac Audio")
+        }
+        return client.preferences.playRemoteAudio ? String(localized: "Mute Mac Audio") : String(localized: "Play Mac Audio")
+    }
+
+    private func audioAction() {
+        switch client.audioState {
+        case .needsResume, .interrupted: client.resumeRemoteAudio()
+        case .unavailable, .standard, .needsMatchClient, .locked:
+            beginModal()
+            showDiagnostics = true
+        default:
+            var preferences = client.preferences
+            preferences.playRemoteAudio.toggle()
+            if client.apply(preferences) { persistPreferences() }
         }
     }
 
-    private func beginFill(_ secret: String) {
-        guard scenePhase == .active, client.state == .connected, fill == nil else { return }
+    private func persistPreferences() {
+        do {
+            try savePreferences(client.preferences)
+            preferenceError = false
+        } catch { preferenceError = true }
+    }
+
+    private var moreActions: some View {
+        NavigationStack {
+            List {
+                Button(String(localized: "Shortcuts"), systemImage: "keyboard") {
+                    showShortcuts.toggle()
+                    showMore = false
+                }
+                Button(String(localized: "Spotlight ⌘Space"), systemImage: "magnifyingglass") {
+                    pendingSpotlight = true
+                    showMore = false
+                }
+                Button(String(localized: "Fit to Screen"), systemImage: "arrow.down.right.and.arrow.up.left") {
+                    resetCounter += 1
+                    showMore = false
+                }
+                if fixture != nil, fixtureArgument("-clipboard-fixture") != nil {
+                    Button(String(localized: "Prepare Clipboard Fixture")) {
+                        try? SystemClipboardWriter().write(.text("Synthetic clipboard item"))
+                        showShortcuts = true
+                        showMore = false
+                    }
+                    .accessibilityIdentifier("fixture.prepareClipboard")
+                }
+                if let fixture, fixtureArgument("-disconnect-fixture") != nil {
+                    Button(String(localized: "Simulate Disconnect")) { fixture.simulateDisconnect(); showMore = false }
+                        .accessibilityIdentifier("fixture.disconnect")
+                }
+                Button(String(localized: "Disconnect"), systemImage: "xmark.circle", role: .destructive, action: disconnect)
+            }
+            .navigationTitle(String(localized: "More Actions"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(String(localized: "Done")) { showMore = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func attachClipboardKeyboard() {
+        let keyboard = self.keyboard
+        client.clipboard.paste = { [weak keyboard] in keyboard?.verifiedPaste() }
+    }
+
+    private func refreshPasswordAvailability() {
+        passwordAvailable = (run?.usesSavedPassword ?? profile.rememberPassword)
+            && ((try? credentials.contains(profileID: profile.id, username: profile.username)) == true)
+        authenticationMethod = passwordAvailable ? authenticator.method() : .unavailable
+    }
+
+    private func beginSavedFill(automatic: Bool = false) {
+        guard canvasInput, fill == nil else { return }
+        guard !keyboard.hasPhysicalKeys else {
+            unlockMessage = String(localized: "Release the other keys first.")
+            return
+        }
+        cancelInput()
+        unlockMessage = nil
+        unlockPhase = .authenticating
         let id = UUID()
         fillID = id
         let generation = client.attemptGeneration
+        let episode = client.lockSignal.episode
+        fill = Task {
+            defer {
+                if fillID == id {
+                    fill = nil
+                    if unlockPhase.status != nil { unlockPhase = .offered }
+                    refreshInput()
+                }
+            }
+            let result = await authenticator.authenticate(
+                reason: String(localized: "Confirm your identity to send your saved password to your Mac.")
+            )
+            guard !Task.isCancelled, fillID == id, attached else { return }
+            guard result == .success else {
+                if result == .failed {
+                    unlockMessage = String(localized: "Couldn’t verify your identity. Try again.")
+                } else if result == .unavailable {
+                    unlockMessage = String(localized: "Set a device passcode or enter your Mac password manually.")
+                }
+                unlockPhase = .offered
+                return
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            @MainActor func identityValid() -> Bool {
+                fillID == id && attached && client.attemptGeneration == generation && client.lockSignal.episode == episode
+                    && !blockingPresentation && UIApplication.shared.applicationState != .background
+            }
+            do {
+                while identityValid(), !canvasInput, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try Task.checkCancellation()
+                guard identityValid(), canvasInput else { return }
+                guard client.allowsSavedPasswordEntry else {
+                    showUnlockMessage(String(localized: "Saved password entry requires an encrypted connection."), automatic: automatic)
+                    return
+                }
+                guard let secret = try run?.readAuthenticatedSavedPassword() else {
+                    passwordAvailable = false
+                    if !automatic { beginModal(); showOneTime = true }
+                    return
+                }
+                let epoch = inputEpoch
+                @MainActor func permit() -> Bool { identityValid() && canvasInput && inputEpoch == epoch }
+                fixture?.record("fill")
+                if automatic {
+                    try await UnlockSequencer().unlock(secret, on: client, isActive: permit) { unlockPhase = $0 }
+                    unlockPhase = .checkingDesktop
+                    try await Task.sleep(for: .seconds(8))
+                    if permit(), client.lockSignal.isLocked {
+                        unlockMessage = String(localized: "Check your Mac’s screen before trying again.")
+                        unlockPhase = .needsManual
+                    }
+                } else {
+                    unlockPhase = .entering
+                    try await UnlockSequencer().fill(secret, on: client, isActive: permit, clearModifiers: {})
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard fillID == id else { return }
+                showUnlockMessage((error as? LocalizedError)?.errorDescription
+                                  ?? String(localized: "Couldn’t enter the password."), automatic: automatic)
+            }
+        }
+        refreshInput()
+    }
+
+    private func showUnlockMessage(_ message: String, automatic: Bool) {
+        if automatic {
+            unlockMessage = message
+            unlockPhase = .needsManual
+        } else { error = message }
+    }
+
+    private func beginFill(_ secret: String) {
+        guard canvasInput, fill == nil else { return }
+        cancelInput()
+        let id = UUID()
+        fillID = id
+        let generation = client.attemptGeneration
+        let epoch = inputEpoch
         fixture?.record("fill")
         fill = Task {
-            defer { if fillID == id { fill = nil } }
+            defer { if fillID == id { fill = nil; refreshInput() } }
             do {
                 try await UnlockSequencer().fill(secret, on: client, isActive: {
-                    UIApplication.shared.applicationState == .active && client.attemptGeneration == generation
-                }, clearModifiers: keyboard.releaseAllModifiers)
+                    canvasInput && fillID == id && inputEpoch == epoch && client.attemptGeneration == generation
+                }, clearModifiers: {})
             } catch is CancellationError {
                 return
             } catch {
                 self.error = (error as? LocalizedError)?.errorDescription ?? String(localized: "Couldn’t enter the password.")
             }
         }
+        refreshInput()
     }
 
     private func cancelFill() {
         guard let fill else { return }
         fillID = UUID()
         fill.cancel()
+        authenticator.cancel()
         self.fill = nil
+        unlockPhase = .offered
+        cancelInput()
+        refreshInput()
     }
 
-    private func cancelSensitiveInput() {
-        cancelFill()
+    private func cancelInput() {
+        inputEpoch &+= 1
+        keyboard.releaseAll()
+    }
+
+    private func cancelSensitiveInput(preservingAuthentication: Bool = false) {
+        if !preservingAuthentication || unlockPhase != .authenticating { cancelFill() }
         keyboardVisible = false
-        keyboard.clear()
+        pendingPassword = nil
         oneTimePassword = ""
         showOneTime = false
+        cancelInput()
+        refreshInput()
+    }
+
+    private func refreshInput() {
+        run?.isBlocked = blockingPresentation || fill != nil
+        client.setInputContext(.init(isKeyWindow: keyWindow, hasBlockingPresentation: blockingPresentation,
+                                     isSensitive: fill != nil, epoch: inputEpoch))
+    }
+
+    private func updateWindow(_ active: Bool) {
+        guard keyWindow != active else { return }
+        keyWindow = active
+        if !active { cancelSensitiveInput(preservingAuthentication: true) }
+        refreshInput()
+    }
+
+    private func pressInput() -> Bool {
+        if fill != nil { cancelFill(); return false }
+        return canvasInput
+    }
+
+    private func beginModal() {
+        cancelFill()
+        cancelInput()
+        keyboardVisible = false
+        modalTransition = true
+        refreshInput()
+    }
+
+    private func finishModal() {
+        modalTransition = false
+        refreshInput()
+    }
+
+    private func finishOneTime() {
+        let password = pendingPassword
+        pendingPassword = nil
+        oneTimePassword = ""
+        finishModal()
+        if let password { beginFill(password.value) }
+    }
+
+    private func finishReconnectPassword() {
+        let password = pendingPassword
+        pendingPassword = nil
+        finishModal()
+        if let password { run?.submit(password: password.value, remember: password.remember) }
+        else { run?.cancelCredential() }
+    }
+
+    private func finishMore() {
+        finishModal()
+        if pendingSpotlight, canvasInput { keyboard.spotlight() }
+        pendingSpotlight = false
     }
 
     private func disconnect() {
@@ -383,6 +755,7 @@ struct RemoteDesktopScreen: View {
         showDiagnostics = false
         close()
     }
+
 }
 
 /// The floating iPad window controls share the leading corner with our custom bar.
@@ -415,75 +788,4 @@ private struct WindowControlMargins: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: Bar, context: Context) {}
-}
-
-struct KeyboardAccessoryBar: View {
-    let keyboard: RemoteKeyboard
-    let onInput: () -> Void
-
-    private struct QuickKey: Identifiable {
-        let label: String
-        let name: String
-        let id: UInt32
-    }
-
-    var body: some View {
-        let keys = [
-            QuickKey(label: "Esc", name: String(localized: "Escape"), id: 0xff1b), QuickKey(label: "Tab", name: String(localized: "Tab"), id: 0xff09),
-            QuickKey(label: "⌫", name: String(localized: "Delete"), id: 0xff08), QuickKey(label: "⏎", name: String(localized: "Return Key"), id: 0xff0d),
-            QuickKey(label: "↑", name: String(localized: "Up Arrow"), id: 0xff52), QuickKey(label: "↓", name: String(localized: "Down Arrow"), id: 0xff54),
-            QuickKey(label: "←", name: String(localized: "Left Arrow"), id: 0xff51), QuickKey(label: "→", name: String(localized: "Right Arrow"), id: 0xff53)
-        ]
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { modifierKeys; quickKeyRow(keys) }
-            VStack(spacing: 5) {
-                modifierKeys
-                quickKeyRow(keys)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .buttonStyle(.plain)
-        .environment(\.colorScheme, .dark)
-    }
-
-    private var modifierKeys: some View {
-        HStack(spacing: 4) {
-            ForEach(RemoteModifier.allCases, id: \.self) { modifier in
-                Button {
-                    onInput()
-                    keyboard.toggle(modifier)
-                } label: {
-                    keyCap(modifier.rawValue, highlight: keyboard.armed.contains(modifier), width: 45)
-                }
-                .accessibilityLabel(String(localized: String.LocalizationValue(modifier.label)))
-                .accessibilityAddTraits(keyboard.armed.contains(modifier) ? [.isSelected] : [])
-                .accessibilityIdentifier("key.modifier.\(modifier.label)")
-            }
-        }
-    }
-
-    private func quickKeyRow(_ keys: [QuickKey]) -> some View {
-        HStack(spacing: 4) {
-            ForEach(keys) { key in
-                Button {
-                    onInput()
-                    keyboard.tap(key.id)
-                } label: {
-                    keyCap(key.label, highlight: false, width: 36)
-                }
-                .accessibilityLabel(key.name)
-                .accessibilityIdentifier("key.\(String(key.id, radix: 16))")
-            }
-        }
-    }
-
-    private func keyCap(_ title: String, highlight: Bool, width: CGFloat) -> some View {
-        Text(title).foregroundStyle(.white).font(.system(size: 14, weight: .semibold, design: .monospaced))
-            // UIKit gives a hardware-keyboard shortcut strip less height than a docked keyboard.
-            .frame(width: width)
-            .frame(minHeight: 0, idealHeight: 42, maxHeight: 42)
-            .background(highlight ? .blue : .white.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
-    }
 }

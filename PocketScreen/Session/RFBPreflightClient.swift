@@ -70,45 +70,101 @@ enum ProbeSocket {
         _ endpoint: NWEndpoint, deadline: ContinuousClock.Instant,
         onReady: @escaping @Sendable (NWConnection, @escaping @Sendable (Result<Value, Error>) -> Void) -> Void
     ) async throws -> Value {
-        try Task.checkCancellation()
-        let budget = ContinuousClock.now.duration(to: deadline)
-        guard budget > .zero else { throw SessionError.timeout }
-        let connection = NWConnection(to: endpoint, using: .tcp)
-        let queue = DispatchQueue(label: "PocketScreen.Probe")
-        let stream = AsyncThrowingStream<Value, Error> { continuation in
-            let finish: @Sendable (Result<Value, Error>) -> Void = { result in
-                if case .success(let value) = result { continuation.yield(value) }
-                continuation.finish(throwing: result.failure)
+        let operation = Operation<Value>(endpoint)
+        let value = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                operation.start(deadline: deadline, onReady: onReady, continuation: continuation)
             }
-            continuation.onTermination = { [weak connection] _ in connection?.cancel() }
-            connection.stateUpdateHandler = { [weak connection] state in
-                guard let connection else { return }
+        } onCancel: {
+            operation.cancel()
+        }
+        withExtendedLifetime(operation) {}
+        try Task.checkCancellation()
+        return value
+    }
+
+    // Every mutable field and every completion is confined to the connection queue.
+    private final class Operation<Value: Sendable>: @unchecked Sendable {
+        private let connection: NWConnection
+        private let queue = DispatchQueue(label: "PocketScreen.Probe")
+        private var continuation: CheckedContinuation<Value, Error>?
+        private var timer: DispatchSourceTimer?
+        private var terminal: Result<Value, Error>?
+
+        init(_ endpoint: NWEndpoint) {
+            connection = NWConnection(to: endpoint, using: .tcp)
+        }
+
+        func start(
+            deadline: ContinuousClock.Instant,
+            onReady: @escaping @Sendable (NWConnection, @escaping @Sendable (Result<Value, Error>) -> Void) -> Void,
+            continuation: CheckedContinuation<Value, Error>
+        ) {
+            queue.async { [weak self] in
+                guard let self else { continuation.resume(throwing: CancellationError()); return }
+                if let terminal = self.terminal {
+                    continuation.resume(with: terminal)
+                    return
+                }
+                self.continuation = continuation
+                let budget = ContinuousClock.now.duration(to: deadline)
+                guard budget > .zero else {
+                    self.finish(.failure(SessionError.timeout))
+                    return
+                }
+                let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                let parts = budget.components
+                timer.schedule(deadline: .now() + Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+                timer.setEventHandler(handler: self.timeoutHandler())
+                self.timer = timer
+                timer.resume()
+                self.connection.stateUpdateHandler = self.stateHandler(onReady: onReady)
+                self.connection.start(queue: self.queue)
+            }
+        }
+
+        private func timeoutHandler() -> @Sendable () -> Void {
+            { [weak self] in
+                guard let self else { return }
+                let denied = self.connection.currentPath?.unsatisfiedReason == .localNetworkDenied
+                self.finish(.failure(denied ? SessionError.permissionDenied : SessionError.timeout))
+            }
+        }
+
+        private func stateHandler(
+            onReady: @escaping @Sendable (NWConnection, @escaping @Sendable (Result<Value, Error>) -> Void) -> Void
+        ) -> @Sendable (NWConnection.State) -> Void {
+            { [weak self] state in
+                guard let self, self.terminal == nil else { return }
                 switch state {
-                case .ready: onReady(connection, finish)
+                case .ready:
+                    self.connection.stateUpdateHandler = nil
+                    onReady(self.connection, self.resultHandler())
                 case .failed(let error), .waiting(let error):
-                    finish(.failure(translate(error, on: connection)))
-                case .cancelled: finish(.failure(CancellationError()))
+                    self.finish(.failure(translate(error, on: self.connection)))
+                case .cancelled: self.finish(.failure(CancellationError()))
                 default: break
                 }
             }
-            let parts = budget.components
-            let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-            let timer = DispatchWorkItem { [weak connection] in
-                let denied = connection?.currentPath?.unsatisfiedReason == .localNetworkDenied
-                finish(.failure(denied ? SessionError.permissionDenied : SessionError.timeout))
-            }
-            queue.asyncAfter(deadline: .now() + seconds, execute: timer)
-            connection.start(queue: queue)
         }
-        defer {
-            connection.cancel()
+
+        private func resultHandler() -> @Sendable (Result<Value, Error>) -> Void {
+            { [weak self] result in self?.finish(result) }
+        }
+
+        func cancel() { queue.async { self.finish(.failure(CancellationError())) } }
+
+        private func finish(_ result: Result<Value, Error>) {
+            dispatchPrecondition(condition: .onQueue(queue))
+            guard terminal == nil else { return }
+            terminal = result
             connection.stateUpdateHandler = nil
+            timer?.cancel()
+            timer = nil
+            connection.cancel()
+            continuation?.resume(with: result)
+            continuation = nil
         }
-        var iterator = stream.makeAsyncIterator()
-        let result = try await iterator.next()
-        try Task.checkCancellation()
-        guard let result else { throw SessionError.unreachable }
-        return result
     }
 
     static func receive(
@@ -143,12 +199,5 @@ enum ProbeSocket {
         case .posix(.ECONNREFUSED): return .connectionRefused
         default: return .unreachable
         }
-    }
-}
-
-private extension Result {
-    var failure: Failure? {
-        if case .failure(let error) = self { return error }
-        return nil
     }
 }

@@ -4,15 +4,25 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 ## Discovery and routes
 
-`BonjourDiscoveryService` browses `_rfb._tcp` and resolves the service at connection time. `MacProfileStore` saves the discovery identity, manual LAN and Tailscale endpoints, username, and viewing preferences under stable profile UUIDs. Route planning can try a second endpoint after a pre-authentication network failure. Authentication and protocol failures end the attempt.
+`BonjourDiscoveryService` browses `_rfb._tcp` and resolves the service at connection time. `MacProfileStore` saves the discovery identity, manual LAN and Tailscale endpoints, username, and viewing preferences under stable profile UUIDs. `NetworkPathSource` supplies a network snapshot to `RoutePlanner`. The first local probe gets a 450 ms head start, or 350 ms for a manually entered LAN address on cellular. `RouteOrchestrator` cancels the other route before it reads a password and hands off the winner. Protocol errors end route selection.
 
 `RFBPreflightClient` checks the server banner and offered security types before the app submits credentials. `RootshellSessionClient` uses the selected security policy in the authenticated session. The security type and the negotiated content encryption are separate values.
+
+`RemoteSessionRun` keeps the desktop page and its temporary credential while an eligible connection is retried. A successful replacement clears the obscured disconnect picture after its first complete frame. The profile store merges settings and connection history into the latest matching profile.
+
+## Media and clipboard
+
+`MediaPolicy` chooses the bandwidth profile from the selected route and network cost. `RemoteAudioController` grants local playback only after a current High Performance frame, while the page is active, unlocked, and configured for Match Window. The package owns the iOS audio session.
+
+`RemoteClipboard` manages foreground eligibility and matches Apple request IDs before sending a paste chord. The system paste control delivers local items through item providers. Incoming items are written to the local-only pasteboard.
 
 ## Presentation and input
 
 `RootshellSessionClient` manages the Standard framebuffer and High Performance video paths. `RemoteCanvasView` hosts the selected rendering layer, coordinates normalized viewport and pointer handling, and preserves the last complete frame during a controlled transport replacement.
 
-`UnlockSequencer` keeps wake, password entry, and Return as separate actions. A disconnect, an app-initiated focus change, or scene deactivation cancels pending input. Passwords saved by user choice are looked up in Keychain by profile UUID and username under an app-specific service. See [Dual-mode sessions and input](DualModeSession.md) for presentation and recovery details.
+`RemoteKeyboard` owns keys across hardware presses, modifier locks, and timed shortcuts. A non-text responder serves hardware input and a separate text field hosts the software keyboard and IME.
+
+`LockEvidence` keeps an episode across a transport replacement. `UnlockSequencer` checks the recognized field after waking and clicking before it sends a locally authorized saved password. Manual wake, password entry, and Return remain separate actions. A disconnect, an app-initiated focus change, or scene deactivation cancels pending input. Passwords saved by user choice are looked up in Keychain by profile UUID and username under an app-specific service. See [Dual-mode sessions and input](DualModeSession.md) for presentation and recovery details.
 
 ## Test fixtures
 

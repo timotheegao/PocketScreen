@@ -1,0 +1,46 @@
+import CoreImage
+import rootshellVNC
+
+enum DisconnectBackdrop: @unchecked Sendable {
+    case image(CGImage, CGRect)
+    case video(CVPixelBuffer, CGRect)
+
+    @MainActor
+    init?(session: VNCSession, presentation: CanvasPresentation) {
+        switch presentation.path {
+        case .video:
+            guard let frame = session.videoBandRenderer.latestComposedFrame else { return nil }
+            self = .video(frame, presentation.region)
+        case .standard:
+            let renderer = session.standardFramebufferRenderer
+            if let buffer = renderer.latestPresentedSurface?.makeRetainedPixelBufferForReading() {
+                self = .video(buffer, presentation.region)
+            } else if let image = renderer.makeCurrentCGImage() {
+                self = .image(image, presentation.region)
+            } else { return nil }
+        case nil: return nil
+        }
+    }
+
+    func render() -> CGImage? {
+        let input: CIImage
+        let region: CGRect
+        switch self {
+        case .image(let image, let crop):
+            input = CIImage(cgImage: image)
+            region = crop
+        case .video(let buffer, let crop):
+            input = CIImage(cvPixelBuffer: buffer)
+            region = crop
+        }
+        let crop = CGRect(x: region.minX, y: input.extent.maxY - region.maxY,
+                          width: region.width, height: region.height).intersection(input.extent)
+        guard !crop.isEmpty, !crop.isNull else { return nil }
+        let scale = min(1, 960 / max(crop.width, crop.height))
+        let scaled = input.cropped(to: crop).transformed(by: .init(translationX: -crop.minX, y: -crop.minY))
+            .transformed(by: .init(scaleX: scale, y: scale))
+        let blurred = scaled.clampedToExtent().applyingGaussianBlur(sigma: 12).cropped(to: scaled.extent)
+        let shade = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.45)).cropped(to: scaled.extent)
+        return CIContext().createCGImage(shade.composited(over: blurred), from: scaled.extent)
+    }
+}

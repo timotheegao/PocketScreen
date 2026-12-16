@@ -12,6 +12,9 @@ struct MacEditorView: View {
         return openedFromDiscovery ? String(localized: "Connect to Mac") : String(localized: "Quick Connect")
     }
 
+    private enum AccountField: Hashable { case username, password }
+
+    @FocusState private var accountFocus: AccountField?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @State private var profile: MacProfile
@@ -98,8 +101,14 @@ struct MacEditorView: View {
             TextField(String(localized: "Mac Username"), text: $profile.username)
                 .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("editor.username")
+                .focused($accountFocus, equals: .username)
+                .submitLabel(quick ? .next : .done)
+                .onSubmit { accountFocus = quick ? .password : nil }
             SecureField(model.hasSavedPassword(profile) ? String(localized: "Replace Saved Password") : String(localized: "Mac Login Password"), text: $password)
-                .textContentType(.password).accessibilityIdentifier("editor.password")
+                .textContentType(.password)
+                .accessibilityIdentifier("editor.password")
+                .focused($accountFocus, equals: .password)
+                .onSubmit { accountFocus = nil }
             if !quick { rememberPassword }
         } header: {
             Text(quick ? String(localized: "Mac Sign-In") : String(localized: "Name & Sign-In"))
@@ -176,6 +185,14 @@ struct MacEditorView: View {
             }
             .accessibilityValue(profile.displaySizingMode.title)
             .accessibilityIdentifier("editor.sizing")
+            Picker(String(localized: "Video Bitrate"), selection: $profile.bandwidthPreference) {
+                ForEach(BandwidthPreference.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .accessibilityIdentifier("editor.bitrate")
+            Toggle(String(localized: "Play Mac Audio"), isOn: $profile.playRemoteAudio)
+                .accessibilityIdentifier("editor.audio")
+            Toggle(String(localized: "Automatically Receive Mac Clipboard"), isOn: $profile.autoReceiveClipboard)
+                .accessibilityIdentifier("editor.clipboard")
         } header: {
             Text(String(localized: "Display & Connection"))
         } footer: {

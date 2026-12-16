@@ -31,6 +31,47 @@ struct RoutePlannerTests {
         #expect(planner.candidates(for: profile) == [.address(tailnet)])
     }
 
+    @Test func cellularScheduleSkipsBonjourButKeepsEnteredLAN() {
+        let planner = RoutePlanner()
+        let cellular = PathSnapshot(status: .satisfied, cellular: true, isExpensive: true)
+        #expect(planner.schedule(for: profile, path: .unknown) ==
+                RouteSchedule(lan: [.bonjour(service), .address(lan)], tail: .address(tailnet), headStart: .milliseconds(450)))
+        #expect(planner.schedule(for: profile, path: cellular) ==
+                RouteSchedule(lan: [.address(lan)], tail: .address(tailnet), headStart: .milliseconds(350)))
+        var tailOnly = profile
+        tailOnly.routePreference = .tailscaleOnly
+        #expect(planner.schedule(for: tailOnly, path: cellular) ==
+                RouteSchedule(lan: [], tail: .address(tailnet), headStart: .zero))
+    }
+
+    @Test func winnerAwaitsCancelledProbeBeforeReadingCredential() async throws {
+        let recorder = RouteRecorder()
+        let gate = RaceGate()
+        let offer = offer
+        var profile = profile
+        profile.bonjourService = nil
+        let routes = RouteOrchestrator(probe: { endpoint, _ in
+            if endpoint.kind == .lan {
+                await gate.open()
+                do { try await Task.sleep(for: .seconds(30)) }
+                catch {
+                    await recorder.probed(.lan)
+                    throw error
+                }
+            }
+            return offer
+        }, sleepUntil: { _ in await gate.wait() })
+        var reads = 0
+        var handoffs = 0
+        try await routes.connect(profile, isCurrent: { true }, password: { reads += 1; return "fixture" }) {
+            endpoint, _, _ in
+            #expect(endpoint.kind == .tailscale)
+            #expect(await recorder.routes == [.lan])
+            handoffs += 1
+        }
+        #expect(reads == 1 && handoffs == 1)
+    }
+
     @Test func bonjourReResolvesAndPreservesIPv6ScopeAndPort() async throws {
         let recorder = RouteRecorder()
         let endpoints = [
@@ -248,5 +289,22 @@ private actor RouteRecorder {
     func nextResolution() -> Int {
         defer { resolutions += 1 }
         return resolutions
+    }
+}
+
+
+private actor RaceGate {
+    private var isOpen = false
+    private var pending: CheckedContinuation<Void, Never>?
+
+    func open() {
+        isOpen = true
+        pending?.resume()
+        pending = nil
+    }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { pending = $0 }
     }
 }

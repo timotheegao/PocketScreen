@@ -40,6 +40,7 @@ struct LoopbackRFBIntegrationTests {
         field.insertText("+-=中文🖥")
         keyboard.toggle(.shift)
         field.insertText("z")
+        await keyboard.waitForIdle()
         client.tapKey(0xff0d)
         client.pointer(origin, mask: 1)
         client.disconnect()
@@ -111,7 +112,33 @@ struct LoopbackRFBIntegrationTests {
         #expect(client.framebufferLayer == nil)
         #expect(client.snapshot == nil)
         #expect(client.diagnostics == nil)
+        try await waitUntil { client.disconnectedBackdrop != nil }
+        #expect(client.disconnectedBackdrop?.width == 192)
+        #expect(client.termination == .lost(.unreachable))
         #expect(server.observedInputs.last == .key(false, 0xff0d))
+    }
+
+    @Test func racingLoopbackRoutesCloseLoserBeforeAuthenticatingWinner() async throws {
+        let banner = ProtocolVersion.v3_8.wireBytes()
+        let slow = try LoopbackRFBServer(scripts: [.init(fragments: [banner], holdOffer: true)])
+        let fast = try LoopbackRFBServer(scripts: [
+            .init(fragments: [banner]), .init(fragments: [banner], servesDesktop: true)
+        ])
+        var profile = MacProfile(name: "Fixture", username: "fixture")
+        profile.lanHost = "127.0.0.1"
+        profile.lanPort = slow.port
+        profile.tailscaleHost = "127.0.0.1"
+        profile.tailscalePort = fast.port
+        profile.performanceMode = .standard
+        let client = RootshellSessionClient(routes: RouteOrchestrator(select: { _, _ in .none }))
+        defer { client.disconnect() }
+        var reads = 0
+        try await client.connect(to: profile) { reads += 1; return "fixture" }
+        try await waitUntil { slow.didClose && client.isInputReady }
+        #expect(reads == 1)
+        #expect(client.diagnostics?.endpoint.kind == .tailscale)
+        #expect(slow.receivedVersions == [banner])
+        #expect(fast.receivedVersions == [banner, banner])
     }
 
     @Test func controlledRestartDrainsOldInputsAndRetainsCanvasAndCredentials() async throws {

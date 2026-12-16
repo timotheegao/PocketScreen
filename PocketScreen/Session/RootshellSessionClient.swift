@@ -28,8 +28,33 @@ final class RootshellSessionClient: RemoteSessionClient {
     @ObservationIgnored private var lockIndicated = false
     @ObservationIgnored private var lastCheck: DisplayCheck?
     private(set) var attemptGeneration: UInt64 = 0
-    private(set) var performanceMode = ConnectionPerformanceMode.autoHighPerformance
-    private(set) var displaySizingMode = DisplaySizingMode.matchClient
+    private(set) var preferences = SessionPreferences()
+    private(set) var mediaStatus = MediaStatus()
+    private(set) var audioState = RemoteAudioState.off
+    let clipboard = RemoteClipboard()
+    private var evidence = LockEvidence()
+    var lockSignal: LockSignal { evidence.signal }
+    private(set) var termination: SessionTermination?
+    private(set) var failedRoute: RouteKind?
+    private(set) var disconnectedBackdrop: CGImage?
+    @ObservationIgnored private let audio = RemoteAudioController()
+    @ObservationIgnored private var pageAttached = false
+    @ObservationIgnored private var inputContext = InputContext()
+    @ObservationIgnored private var sawConnected = false
+    @ObservationIgnored private var previouslyReady = false
+    @ObservationIgnored private var backdropToken = UUID()
+    @ObservationIgnored private var backdropTask: Task<Void, Never>?
+    @ObservationIgnored private var account = ""
+    @ObservationIgnored private var nextConfigurationIsControlled = false
+    @ObservationIgnored private var unlockInspection = UUID()
+    @ObservationIgnored private var inspectingUnlock = false
+
+    var allowsSavedPasswordEntry: Bool {
+        switch session?.negotiatedContentEncryption {
+        case .some(.appleComCryption), .some(.tlsX509): true
+        default: false
+        }
+    }
     private(set) var presentation = CanvasPresentation()
 
     init(routes: RouteOrchestrator = RouteOrchestrator(), firstPictureTimeout: Duration = .seconds(14),
@@ -42,7 +67,8 @@ final class RootshellSessionClient: RemoteSessionClient {
     var state: RemoteConnectionState { status }
     var reportsLoginWindow: Bool? { session?.reportsLoginWindow }
     var isInputReady: Bool {
-        guard canvasActive, status == .connected, let session else { return false }
+        guard canvasActive, status == .connected, let session, session.connectionState.isConnected,
+              !presentation.region.isEmpty else { return false }
         return session.isHighPerformanceMode
             ? session.transportPicture == .video && presentation.path == .video
             : session.transportPicture == .standard && presentation.path == .standard
@@ -105,13 +131,16 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func connect(to profile: MacProfile, password: @escaping @MainActor () throws -> String) async throws {
         try Task.checkCancellation()
-        disconnect()
-        status = .connecting
-        performanceMode = profile.performanceMode
-        displaySizingMode = profile.displaySizingMode
+        retireSession(terminal: .connecting)
+        termination = nil
+        failedRoute = nil
+        preferences = profile.sessionPreferences
+        account = profile.username
+        reconcileAudio()
         let generation = connectionID
         let task = Task {
-            try await routes.connect(profile, isCurrent: { self.connectionID == generation }, password: password) {
+            try await routes.connect(profile, isCurrent: { self.connectionID == generation }, password: password,
+                                     didFail: { self.failedRoute = $0 }) {
                 endpoint, policy, secret in
                 try await self.establish(endpoint, policy: policy, username: profile.username,
                                          password: secret, generation: generation)
@@ -138,8 +167,8 @@ final class RootshellSessionClient: RemoteSessionClient {
             observePresentation(session)
         } catch {
             guard connectionID == generation else { throw CancellationError() }
-            disconnect()
-            if let error = error as? SessionError { status = .failed(error) }
+            let failure = error as? SessionError ?? .handshakeFailed
+            retireSession(terminal: .failed(failure), reason: .blocked(failure))
             throw error
         }
     }
@@ -153,15 +182,25 @@ final class RootshellSessionClient: RemoteSessionClient {
         case .failed, .disconnected:
             // A failed initial/replacement handshake may still have queued library
             // events. Drop ownership before retiring it so they cannot re-enter.
-            retireSession(terminal: next)
+            let cause = active.lastError
+            let error = cause == nil ? SessionError.disconnected : Self.handshakeError(cause, fallback: nil)
+            let canRecover = sawConnected && !nextConfigurationIsControlled
+                && (error == .disconnected || error == .unreachable || error == .timeout)
+            failedRoute = endpoint?.kind
+            retireSession(terminal: next, reason: canRecover ? .lost(error) : .blocked(error))
         case .reconnecting:
             if case .reconnecting = status { return }
             invalidateTransport()
             status = next
+            if active.configuration.videoQualityMode == .standard && !lockIndicated {
+                recovery.fellBackForMedia()
+            }
+            reconcileAudio()
             armReconnectDeadline(active)
         case .connected:
             reconnectDeadline?.cancel()
             status = next
+            reconcileAudio()
             armMediaDeadline(active)
         case .connecting, .idle: status = next
         }
@@ -175,7 +214,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled, let self, let active, self.session === active,
                   case .reconnecting = self.state else { return }
-            self.retireSession(terminal: .failed(.timeout))
+            self.retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
         }
     }
 
@@ -186,13 +225,20 @@ final class RootshellSessionClient: RemoteSessionClient {
         mediaDeadline?.cancel()
         lastCheck = nil
         approvedTarget = nil
-        lockIndicated = false
+        previouslyReady = false
+        unlockInspection = UUID()
+        inspectingUnlock = false
+        clipboard.invalidate()
     }
 
     private func observePresentation(_ active: VNCSession) {
         guard session === active else { return }
         let facts = withObservationTracking {
             _ = active.connectionState
+            _ = active.remoteAudioPhase
+            _ = active.clipboardContentSupport
+            _ = active.supportsRemoteClipboardRequest
+            _ = active.supportsRemoteSharedClipboardControl
             return (active.transportPicture, active.isHighPerformanceMode,
              active.presentedFramebufferRegion ?? CGRect(origin: .zero, size: active.presentedFramebufferSize),
              active.reportsLoginWindow, active.loginPasswordPromptPending,
@@ -206,7 +252,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         var next = presentation
         next.receive(highPerformance: facts.1, picture: facts.0, region: facts.2)
         if next != presentation { presentation = next }
-        let lock = facts.3 == true || facts.4
+        evidence.observe(report: facts.3, prompt: facts.4)
+        let lock = lockSignal.isLocked
         if lock && !lockIndicated {
             approvedTarget = nil
             active.cancelPendingDisplayResize()
@@ -214,11 +261,19 @@ final class RootshellSessionClient: RemoteSessionClient {
             lastCheck = nil
         }
         lockIndicated = lock
+        if lock && facts.4 { _ = active.consumeLoginPasswordPromptRequest() }
+        if previouslyReady && !isInputReady { releaseInput(active); clipboard.invalidate() }
+        previouslyReady = isInputReady
+        reconcileAudio()
+        reconcileClipboard()
         if lock, active.configuration.videoQualityMode == .adaptive {
             if reconnectStandard(active) { recovery.fellBackForLock() }
             return
         }
         if isInputReady {
+            sawConnected = true
+            nextConfigurationIsControlled = false
+            clearBackdrop()
             mediaDeadline?.cancel()
             mediaDeadline = nil
         } else if mediaDeadline == nil {
@@ -237,7 +292,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             if active.configuration.videoQualityMode == .adaptive {
                 self.mediaFailed(active)
             } else {
-                self.retireSession(terminal: .failed(.timeout))
+                self.retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
             }
         }
     }
@@ -247,37 +302,160 @@ final class RootshellSessionClient: RemoteSessionClient {
         if reconnectStandard(active) {
             recovery.fellBackForMedia()
         } else if active.connectionState.isConnected {
-            retireSession(terminal: .failed(.timeout))
+            retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
         }
     }
 
     private func reconnectStandard(_ active: VNCSession) -> Bool {
-        var config = active.configuration
-        config.enableHighPerformanceMode = false
-        config.videoQualityMode = .standard
-        return active.reconnect(with: config)
+        reconnect(active, preferences: preferences, forceStandard: true)
     }
 
-    @discardableResult
-    func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool {
-        guard let active = session, state == .connected, active.connectionState.isConnected else { return false }
-        guard performance != performanceMode || sizing != displaySizingMode else { return true }
+    private func plan(_ preferences: SessionPreferences, forceStandard: Bool, route: RouteKind) -> MediaPolicy.Plan {
+        MediaPolicy.plan(preferences, route: route, path: routes.path(), forceStandard: forceStandard)
+    }
+
+    private func reconnect(_ active: VNCSession, preferences: SessionPreferences, forceStandard: Bool) -> Bool {
+        guard let endpoint else { return false }
+        let plan = plan(preferences, forceStandard: forceStandard, route: endpoint.kind)
         var config = active.configuration
-        if performance != performanceMode {
-            config.enableHighPerformanceMode = performance == .autoHighPerformance && !lockIndicated
-            config.videoQualityMode = config.enableHighPerformanceMode ? .adaptive : .standard
-            config.highPerformanceBandwidth = .full
-        }
-        config.displaySizingMode = sizing == .physical ? .remoteDisplay : .matchClient
-        let locked = lockIndicated
-        guard active.reconnect(with: config) else { return false }
-        if performance != performanceMode {
-            recovery = SessionRecovery()
-            if performance == .autoHighPerformance && locked { recovery.fellBackForLock() }
-        }
-        performanceMode = performance
-        displaySizingMode = sizing
+        config.enableHighPerformanceMode = plan.adaptive
+        config.videoQualityMode = plan.adaptive ? .adaptive : .standard
+        config.displaySizingMode = plan.sizing == .matchClient ? .matchClient : .remoteDisplay
+        config.highPerformanceBandwidth = plan.bandwidth == .full ? .full : .constrained
+        config.enableRemoteAudio = plan.receivesAudio
+        config.syncVideoToRemoteAudio = false
+        active.setRemoteAudioPlaybackAllowed(false)
+        guard active.reconnect(with: config) else { reconcileAudio(); return false }
+        nextConfigurationIsControlled = true
+        mediaStatus.resolved = plan.bandwidth
         return true
+    }
+
+    func apply(_ value: SessionPreferences) -> Bool {
+        let modesChanged = value.performanceMode != preferences.performanceMode
+        let sizingChanged = value.displaySizingMode != preferences.displaySizingMode
+        let bandwidthChanged = value.bandwidthPreference != preferences.bandwidthPreference
+        if modesChanged || sizingChanged || bandwidthChanged {
+            guard let active = session, let endpoint, state == .connected, active.connectionState.isConnected else {
+                return false
+            }
+            let adaptive = active.configuration.videoQualityMode == .adaptive
+            let draft = plan(value, forceStandard: lockIndicated || (!modesChanged && !adaptive), route: endpoint.kind)
+            let sameBandwidth = (active.configuration.highPerformanceBandwidth == .full) == (draft.bandwidth == .full)
+            let needsRestart = sizingChanged || draft.adaptive != adaptive
+                || (bandwidthChanged && adaptive && !sameBandwidth)
+            if needsRestart, !reconnect(active, preferences: value, forceStandard: !draft.adaptive) { return false }
+            if modesChanged && lockIndicated && value.performanceMode == .autoHighPerformance {
+                recovery.fellBackForLock()
+            }
+        }
+        preferences = value
+        reconcileAudio()
+        reconcileClipboard()
+        return true
+    }
+
+    func retryHighPerformance() -> Bool {
+        guard let active = session, isInputReady, !lockIndicated,
+              performanceMode == .autoHighPerformance, active.configuration.videoQualityMode == .standard else {
+            return false
+        }
+        return reconnect(active, preferences: preferences, forceStandard: false)
+    }
+
+    func resumeRemoteAudio() {
+        if audio.needsRebuild {
+            guard let active = session, isInputReady, !lockIndicated,
+                  reconnect(active, preferences: preferences, forceStandard: !active.isHighPerformanceMode) else { return }
+        }
+        audio.resume()
+        reconcileAudio()
+    }
+
+    private func reconcileAudio() {
+        let active = session
+        let standard = performanceMode == .standard || (isInputReady && active?.isHighPerformanceMode == false)
+        let video = isInputReady && active?.transportPicture == .video && active?.isHighPerformanceMode == true
+            && active?.configuration.videoQualityMode == .adaptive
+        let phase = active?.remoteAudioPhase ?? .idle
+        let next = audio.reconcile(preferences, attached: pageAttached, active: canvasActive, video: video,
+                                   standard: standard, locked: lockIndicated, phase: phase) {
+            active?.setRemoteAudioPlaybackAllowed($0)
+        }
+        if next != audioState { audioState = next }
+        let srpOnly = active.map { SecurityType.offersAppleSRPWithoutMacTypes($0.getDiagnostics().offeredSecurityTypes) } ?? false
+        let activeBandwidth: ResolvedBandwidth? = video
+            ? (active?.configuration.highPerformanceBandwidth == .full || srpOnly ? .full : .constrained) : nil
+        let status = MediaStatus(requested: preferences.bandwidthPreference, resolved: mediaStatus.resolved,
+                                 active: activeBandwidth)
+        if status != mediaStatus { mediaStatus = status }
+    }
+
+    func setPageAttached(_ attached: Bool) {
+        pageAttached = attached
+        if attached { audio.attach { [weak self] in self?.reconcileAudio() } }
+        else { audio.detach(); clipboard.invalidate() }
+        reconcileAudio()
+        reconcileClipboard()
+    }
+
+    func setInputContext(_ context: InputContext) {
+        guard context != inputContext else { return }
+        if inputContext.epoch != context.epoch || !context.isKeyWindow || context.hasBlockingPresentation
+            || context.isSensitive { clipboard.invalidate() }
+        inputContext = context
+        reconcileClipboard()
+    }
+
+    private func reconcileClipboard() {
+        guard let active = session else { return }
+        let native = active.getDiagnostics().clientVersion?.isApple == true
+        let eligible = isInputReady && pageAttached && !lockIndicated && inputContext.isKeyWindow
+            && !inputContext.hasBlockingPresentation && !inputContext.isSensitive
+        guard eligible else {
+            if clipboard.canSend { clipboard.invalidate() }
+            clipboard.setAvailability(nativeApple: native, canSubscribe: active.supportsRemoteSharedClipboardControl)
+            return
+        }
+        clipboard.update(.init(ready: true, nativeApple: native, canRequest: active.supportsRemoteClipboardRequest,
+                               canSubscribe: active.supportsRemoteSharedClipboardControl,
+                               wantsAutomatic: preferences.autoReceiveClipboard,
+                               accepts: active.clipboardContentSupport.accepts,
+                               send: { [weak active] in active?.sendClipboard($0) },
+                               tagged: { [weak active] in active?.requestTaggedAppleClipboard() },
+                               request: { [weak active] in active?.requestRemoteClipboard() },
+                               subscribe: { [weak active] in active?.setRemoteSharedClipboardEnabled($0) }))
+    }
+
+    func releaseAllInput() {
+        if let session { releaseInput(session) }
+    }
+
+    func inspectUnlockTarget() async -> UnlockTarget? {
+        guard !inspectingUnlock, let active = session, isInputReady, lockSignal.state == .locked,
+              let frame = DesktopEvidence(active.presentedFrame) else { return nil }
+        displayCheck?.cancel()
+        lastCheck = nil
+        inspectingUnlock = true
+        let inspection = unlockInspection
+        defer {
+            if inspection == unlockInspection { inspectingUnlock = false }
+        }
+        let generation = attemptGeneration
+        let signal = lockSignal
+        let region = presentation.region
+        let username = account
+        let target = await Task.detached(priority: .utility) {
+            LockEvidence.inspect(frame, username: username, reported: signal.reported, visualPrompt: signal.visualPrompt,
+                                 region: region, generation: generation, episode: signal.episode)
+        }.value
+        guard !Task.isCancelled, session === active, attemptGeneration == generation,
+              isInputReady, lockSignal == signal, presentation.region == region else { return nil }
+        return target
+    }
+
+    func checkDesktopAfterReturn() {
+        if let session { scheduleDisplayCheck(session, force: true) }
     }
 
     private struct DisplayCheck: Equatable {
@@ -288,8 +466,11 @@ final class RootshellSessionClient: RemoteSessionClient {
     }
 
     func setCanvasActive(_ active: Bool) {
-        guard let session, canvasActive != active else { return }
+        guard canvasActive != active else { return }
         canvasActive = active
+        reconcileAudio()
+        reconcileClipboard()
+        guard let session else { return }
         session.cancelPendingDisplayResize()
         approvedTarget = nil
         lastCheck = nil
@@ -332,23 +513,41 @@ final class RootshellSessionClient: RemoteSessionClient {
               active.reportsLoginWindow != true, let picture = active.transportPicture else { return }
         let target = displaySizingMode == .matchClient && supportsResize(active)
             ? viewportTarget : nil
-        guard recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
+        guard force || lockIndicated || recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
         let check = DisplayCheck(target: target, reportedLock: active.reportsLoginWindow, picture: picture,
                                  prompted: active.loginPasswordPromptPending)
         guard force || check != lastCheck else { return }
         lastCheck = check
         displayCheck?.cancel()
+        let generation = attemptGeneration
         displayCheck = Task { [weak self, weak active] in
-            // Let rotation, unlock animation and the first decoded frame settle.
-            for delay in [Duration.milliseconds(650), .seconds(2)] {
-                try? await Task.sleep(for: delay)
-                guard !Task.isCancelled, let self, let active, self.session === active,
-                      active.reportsLoginWindow != true, active.connectionState.isConnected,
-                      let evidence = DesktopEvidence(active.presentedFrame) else { return }
-                let visible = await Task.detached(priority: .utility) { evidence.hasMenuBar() }.value
-                guard !Task.isCancelled else { return }
-                if visible { self.applyDesktopConfirmation(active); return }
-            }
+            var previous: [UInt8]?
+            var attempt = 0
+            repeat {
+                do { try await Task.sleep(for: attempt == 0 ? .milliseconds(650) : .seconds(2)) }
+                catch { return }
+                guard let self, let active, self.session === active, self.attemptGeneration == generation,
+                      self.isInputReady, active.reportsLoginWindow != true else { return }
+                let repeatWhileLocked = self.lockIndicated
+                if !self.inspectingUnlock, let evidence = DesktopEvidence(active.presentedFrame) {
+                    let prior = previous
+                    let shouldForce = force && attempt < 2
+                    let result = await Task.detached(priority: .utility) {
+                        let signature = repeatWhileLocked ? evidence.luminanceSignature() : []
+                        let changed = shouldForce || !repeatWhileLocked || signature != prior
+                        return (signature, changed && evidence.hasMenuBar())
+                    }.value
+                    guard !Task.isCancelled, self.session === active, self.attemptGeneration == generation,
+                          self.isInputReady else { return }
+                    previous = result.0
+                    if result.1 {
+                        self.applyDesktopConfirmation(active)
+                        return
+                    }
+                }
+                attempt += 1
+                if attempt >= 2 && !repeatWhileLocked { return }
+            } while !Task.isCancelled
         }
     }
 
@@ -360,13 +559,12 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func applyDesktopConfirmation(_ active: VNCSession) {
         guard canvasActive, session === active, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true, active.transportPicture != nil else { return }
-        if performanceMode == .autoHighPerformance && recovery.takeUnlockUpgrade() {
-            var config = active.configuration
-            config.enableHighPerformanceMode = true
-            config.videoQualityMode = .adaptive
-            config.highPerformanceBandwidth = .full
-            if active.reconnect(with: config) { return }
-        }
+        evidence.confirmedDesktop()
+        lockIndicated = false
+        reconcileAudio()
+        reconcileClipboard()
+        if performanceMode == .autoHighPerformance && recovery.takeUnlockUpgrade(),
+           reconnect(active, preferences: preferences, forceStandard: false) { return }
         if displaySizingMode == .matchClient, supportsResize(active),
            let target = viewportTarget {
             approvedTarget = target
@@ -382,19 +580,37 @@ final class RootshellSessionClient: RemoteSessionClient {
         try Task.checkCancellation()
         guard connectionID == generation else { throw CancellationError() }
         retiring = nil
+        let plan = plan(preferences, forceStandard: lockIndicated, route: endpoint.kind)
+        mediaStatus.resolved = plan.bandwidth
         let configuration = VNCConfiguration(
-            enableHighPerformanceMode: performanceMode == .autoHighPerformance,
-            videoQualityMode: performanceMode == .autoHighPerformance ? .adaptive : .standard,
+            enableHighPerformanceMode: plan.adaptive,
+            videoQualityMode: plan.adaptive ? .adaptive : .standard,
+            highPerformanceBandwidth: plan.bandwidth == .full ? .full : .constrained,
             displaySizingMode: displaySizingMode == .matchClient ? .matchClient : .remoteDisplay, displayCount: 1,
-            displayMode: .oneDisplay, enableRemoteAudio: false, promptForLoginPasswordAtLoginWindow: true,
+            displayMode: .oneDisplay, enableRemoteAudio: plan.receivesAudio, syncVideoToRemoteAudio: false,
+            promptForLoginPasswordAtLoginWindow: true,
             remoteSystem: .mac, targetFrameRate: 60, enableProtocolTrace: false,
             reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0), securityPolicy: policy
         )
         let session = VNCSession(configuration: configuration)
+        session.setRemoteAudioPlaybackAllowed(false)
         self.session = session
         self.endpoint = endpoint
+        session.onAppleClipboardEvent = { [weak self, weak session] event in
+            guard let self, let session, self.session === session else { return }
+            self.clipboard.receiveApple(event)
+        }
+        session.onServerClipboardContent = { [weak self, weak session] content in
+            guard let self, let session, self.session === session else { return }
+            self.clipboard.receiveUntagged(content)
+        }
         session.willReconnect = { [weak self, weak session] in
-            if let self, let session, self.session === session { self.releaseInput(session) }
+            if let self, let session, self.session === session {
+                session.setRemoteAudioPlaybackAllowed(false)
+                self.releaseInput(session)
+                self.clipboard.invalidate()
+                self.nextConfigurationIsControlled = true
+            }
         }
         session.onMediaBootstrapFailure = { [weak self, weak session] _ in
             if let session { self?.mediaFailed(session) }
@@ -461,10 +677,33 @@ final class RootshellSessionClient: RemoteSessionClient {
     func flushInput() async { await session?.flushPendingInput() }
 
     func disconnect() {
-        retireSession(terminal: .disconnected)
+        retireSession(terminal: .disconnected, reason: .user)
+        evidence = LockEvidence()
+        lockIndicated = false
+        recovery = SessionRecovery()
+        viewportTarget = nil
+        clearBackdrop()
     }
 
-    private func retireSession(terminal: RemoteConnectionState) {
+    func clearBackdrop() {
+        backdropToken = UUID()
+        backdropTask?.cancel()
+        backdropTask = nil
+        if disconnectedBackdrop != nil { disconnectedBackdrop = nil }
+    }
+
+    private func captureBackdrop(_ old: VNCSession) {
+        guard canvasActive, let frame = DisconnectBackdrop(session: old, presentation: presentation) else { return }
+        clearBackdrop()
+        let token = backdropToken
+        backdropTask = Task { [weak self] in
+            let image = await Task.detached(priority: .utility) { frame.render() }.value
+            guard !Task.isCancelled, let self, self.backdropToken == token, !self.isInputReady else { return }
+            self.disconnectedBackdrop = image
+        }
+    }
+
+    private func retireSession(terminal: RemoteConnectionState, reason: SessionTermination? = nil) {
         connectionID = UUID()
         invalidateTransport()
         connecting?.cancel()
@@ -472,16 +711,17 @@ final class RootshellSessionClient: RemoteSessionClient {
         let old = session
         session = nil
         if let old {
+            old.setRemoteAudioPlaybackAllowed(false)
+            old.onAppleClipboardEvent = nil
+            old.onServerClipboardContent = nil
+            if reason != nil, reason != .user, reason != .superseded { captureBackdrop(old) }
             releaseInput(old)
             if old.connectionState.isConnected {
-                let deadline = Task {
-                    try await Task.sleep(for: .milliseconds(200))
-                    old.disconnect()
-                }
+                let flush = Task { await old.flushPendingInput() }
                 retiring = Task {
-                    await old.flushPendingInput()
-                    deadline.cancel()
+                    try? await Task.sleep(for: .milliseconds(200))
                     old.disconnect()
+                    flush.cancel()
                 }
             } else {
                 old.disconnect()
@@ -490,10 +730,11 @@ final class RootshellSessionClient: RemoteSessionClient {
         endpoint = nil
         pointerPosition = .zero
         presentation = .init()
-        viewportTarget = nil
-        canvasActive = true
-        recovery = .init()
+        sawConnected = false
+        nextConfigurationIsControlled = false
+        termination = reason
         status = terminal
+        reconcileAudio()
     }
 
     private func releaseInput(_ active: VNCSession) {
@@ -508,6 +749,7 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func pointer(_ point: CGPoint, mask: UInt8) {
         guard let session, state == .connected, isInputReady || (mask == 0 && pointerMask != 0) else { return }
+        if mask != 0 { clipboard.markRemoteInteraction() }
         pointerPosition = point
         pointerMask = mask
         let (x, y) = presentation.coordinates(point)
@@ -537,6 +779,7 @@ final class RootshellSessionClient: RemoteSessionClient {
     func key(_ keysym: UInt32, down: Bool) {
         guard state == .connected, keysym != 0, isInputReady || (!down && heldKeys.contains(keysym)) else { return }
         if down {
+            clipboard.markRemoteInteraction()
             if !heldKeys.contains(keysym) { heldKeys.append(keysym) }
         } else {
             heldKeys.removeAll { $0 == keysym }
@@ -546,7 +789,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         }, usesAppleModifierConvention: { [weak self] in
             self?.session?.serverUsesAppleModifierConvention == true
         }).handleKeysym(downFlag: down, keysym: keysym)
-        if !down, keysym == 0xff0d, let session { scheduleDisplayCheck(session, force: true) }
+        if !down, keysym == 0xff0d { checkDesktopAfterReturn() }
     }
 
     func wake() {
@@ -554,5 +797,21 @@ final class RootshellSessionClient: RemoteSessionClient {
         session.sendKeyEvent(downFlag: true, key: 0xffe1)
         session.sendKeyEvent(downFlag: false, key: 0xffe1)
         session.reconcileDisplayPresentation()
+    }
+}
+
+
+enum MacKeyMapping {
+    static func symbol(usage: UInt32, characters: String, ignoringModifiers: String,
+                       flags: UIKeyModifierFlags) -> UInt32 {
+        let clean = KeyboardInputHandler.hardwareCharacters(
+            characters: characters, charactersIgnoringModifiers: ignoringModifiers,
+            controlOrCommandDown: !flags.intersection([.control, .command, .alternate]).isEmpty
+        )
+        return KeyboardInputHandler.keysymForHIDUsage(usage, characters: clean, appleModifierConvention: true)
+    }
+
+    static func function(_ number: Int) -> UInt32 {
+        KeyboardInputHandler.keysymForFunctionKey(number)
     }
 }

@@ -1,5 +1,6 @@
 import Observation
 import RFBProtocol
+import rootshellVNC
 import SwiftUI
 import UIKit
 
@@ -45,6 +46,11 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         self.matchesViewport = matchesViewport
         self.connectionFailure = connectionFailure
         self.path = path
+        if let lock = fixtureArgument("-lock-fixture"), lock != "none" {
+            lockSignal = .init(episode: 1, reported: lock == "reported", visualPrompt: lock != "reported", state: .locked)
+        }
+        if fixtureArgument("-audio-fixture") == "routeLost" { audio.receive(.routeLost) }
+        if fixtureArgument("-audio-fixture") == "interrupted" { audio.receive(.interruption) }
         if drawDesktop { display.contents = Self.desktopImage(workspace: framebufferSize) }
         display.contentsGravity = .resize
         feedback.path = UIBezierPath(ovalIn: CGRect(x: -9, y: -9, width: 18, height: 18)).cgPath
@@ -57,13 +63,37 @@ final class RecordingMockSessionClient: RemoteSessionClient {
 
     var presentation: CanvasPresentation { .init(path: path, region: CGRect(origin: .zero, size: framebufferSize)) }
     var cursor = CanvasCursor()
-    var performanceMode = ConnectionPerformanceMode.autoHighPerformance
-    var displaySizingMode = DisplaySizingMode.matchClient
-    func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool {
+    var preferences = SessionPreferences()
+    var mediaStatus: MediaStatus {
+        .init(requested: preferences.bandwidthPreference, resolved: resolved, active: path == .video ? resolved : nil)
+    }
+    private var resolved: ResolvedBandwidth {
+        MediaPolicy.resolve(preferences.bandwidthPreference, route: diagnostics?.endpoint.kind ?? .lan, path: .unknown)
+    }
+    private let audio = RemoteAudioController()
+    var audioState = RemoteAudioState.off
+    let clipboard = RemoteClipboard()
+    var lockSignal = LockSignal()
+    var termination: SessionTermination?
+    var disconnectedBackdrop: CGImage?
+    var allowsSavedPasswordEntry = true
+    var failedRoute: RouteKind?
+    private var canvasActive = true
+    private var attached = false
+    private var context = InputContext()
+    private var clipboardID: UInt32 = 0
+    private var upload: VNCClipboardContent?
+    private var replyTask: Task<Void, Never>?
+
+    func apply(_ value: SessionPreferences) -> Bool {
         guard state == .connected else { return false }
-        guard performance != performanceMode || sizing != displaySizingMode else { return true }
-        performanceMode = performance
-        displaySizingMode = sizing
+        let prior = preferences
+        let priorBandwidth = resolved
+        preferences = value
+        reconcile()
+        let performance = value.performanceMode
+        guard performance != prior.performanceMode || value.displaySizingMode != prior.displaySizingMode
+            || (path == .video && priorBandwidth != resolved) else { return true }
         attemptGeneration += 1
         state = .reconnecting(toStandard: performance == .standard)
         modeChange = Task { [weak self] in
@@ -71,6 +101,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
             guard !Task.isCancelled, let self else { return }
             self.path = performance == .standard ? .standard : .video
             self.state = .connected
+            self.reconcile()
         }
         return true
     }
@@ -83,8 +114,71 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         framebufferSize = pixels
         display.contents = Self.desktopImage(workspace: CGSize(width: Int(target.pointWidth), height: Int(target.pointHeight)))
     }
-    func setCanvasActive(_ active: Bool) {}
-    func confirmVisibleDesktop() {}
+    func setCanvasActive(_ active: Bool) { canvasActive = active; reconcile() }
+    func setPageAttached(_ attached: Bool) { self.attached = attached; reconcile() }
+    func setInputContext(_ context: InputContext) {
+        if self.context != context { clipboard.invalidate() }
+        self.context = context
+        reconcile()
+    }
+    func releaseAllInput() {}
+    func clearBackdrop() { disconnectedBackdrop = nil }
+    func checkDesktopAfterReturn() {}
+    func confirmVisibleDesktop() { lockSignal.state = .desktop; reconcile() }
+    func inspectUnlockTarget() async -> UnlockTarget? {
+        guard lockSignal.state == .locked, fixtureArgument("-lock-fixture") != "ambiguous" else { return nil }
+        return .init(generation: attemptGeneration, episode: lockSignal.episode, region: presentation.region,
+                     point: CGPoint(x: framebufferSize.width / 2, y: framebufferSize.height * 0.695))
+    }
+    func resumeRemoteAudio() { audio.resume(); reconcile() }
+    func retryHighPerformance() -> Bool {
+        guard state == .connected, path == .standard, performanceMode == .autoHighPerformance else { return false }
+        attemptGeneration &+= 1
+        path = .video
+        reconcile()
+        return true
+    }
+
+    private func reconcile() {
+        let phase: VNCSession.RemoteAudioPhase =
+            fixtureArgument("-audio-fixture") == "unavailable" ? .unavailable : .running
+        audioState = audio.reconcile(preferences, attached: attached, active: canvasActive,
+                                     video: path == .video && isInputReady, standard: path == .standard,
+                                     locked: lockSignal.isLocked, phase: phase) { _ in }
+        let ready = attached && canvasActive && context.isKeyWindow && !context.hasBlockingPresentation
+            && !context.isSensitive && isInputReady && !lockSignal.isLocked
+        guard ready else { clipboard.invalidate(); return }
+        let native = fixtureArgument("-clipboard-fixture") != "textOnly"
+        clipboard.update(.init(ready: true, nativeApple: native, canRequest: native, canSubscribe: native,
+                               wantsAutomatic: preferences.autoReceiveClipboard,
+                               accepts: { native || $0 == "public.utf8-plain-text" },
+                               send: { [weak self] content in self?.upload = content; self?.record("clipboard:send") },
+                               tagged: { [weak self] in self?.fixtureClipboardRequest() },
+                               subscribe: { [weak self] in self?.record("clipboard:auto:\($0)") }))
+    }
+
+    private func fixtureClipboardRequest() -> UInt32 {
+        clipboardID &+= 1
+        let id = clipboardID
+        guard fixtureArgument("-clipboard-fixture") != "timeout" else { return id }
+        let content = fixtureArgument("-clipboard-fixture") == "mismatch" ? .text("different") : upload ?? .text("Mac")
+        replyTask = Task { [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.clipboard.receiveApple(.reply(id, content))
+        }
+        return id
+    }
+
+    func simulateDisconnect() {
+        if let image = Self.desktopImage(workspace: framebufferSize) {
+            disconnectedBackdrop = DisconnectBackdrop.image(image, presentation.region).render()
+        }
+        termination = fixtureArgument("-disconnect-fixture") == "auth" ? .blocked(.authentication) : .lost(.disconnected)
+        state = termination == .blocked(.authentication) ? .failed(.authentication) : .disconnected
+        attemptGeneration &+= 1
+        reconcile()
+    }
     func diagnosticSnapshot() async -> SessionSnapshot? {
         record("sample")
         return .init(path: presentation.path, framebuffer: framebufferSize, region: presentation.region, statistics: nil)
@@ -109,10 +203,12 @@ final class RecordingMockSessionClient: RemoteSessionClient {
             }
             diagnostics = SessionDiagnostics(endpoint: endpoint, securityType: 33, encryption: "Apple ComCryption")
         }
-        performanceMode = profile.performanceMode
-        displaySizingMode = profile.displaySizingMode
+        preferences = profile.sessionPreferences
+        if attemptGeneration > 1, fixtureArgument("-disconnect-fixture") == "fail" { throw SessionError.timeout }
         attemptGeneration += 1
         state = .connected
+        termination = nil
+        reconcile()
     }
 
     func disconnect() {
@@ -120,6 +216,8 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         modeChange = nil
         attemptGeneration += 1
         state = .disconnected
+        termination = .user
+        reconcile()
         record("disconnect")
     }
 
@@ -227,16 +325,15 @@ final class RecordingMockSessionClient: RemoteSessionClient {
 }
 
 struct DesktopFixtureView: View {
-    @State private var client = RecordingMockSessionClient(
-        path: ProcessInfo.processInfo.arguments.contains("-video-fixture") ? .video : .standard,
-        matchesViewport: ProcessInfo.processInfo.arguments.contains("-match-fixture")
-    )
+    @State private var client: RecordingMockSessionClient
     @State private var credentials: FixtureCredentialStore
+    @State private var run: RemoteSessionRun
     @State private var closed = false
     private static var profile: MacProfile {
         var profile = MacProfile(id: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)),
                                  name: String(localized: "Studio Mac"), username: "studio")
         profile.rememberPassword = true
+        profile.playRemoteAudio = ["running", "interrupted", "routeLost", "unavailable"].contains(fixtureArgument("-audio-fixture"))
         return profile
     }
 
@@ -247,16 +344,84 @@ struct DesktopFixtureView: View {
             ? String(repeating: "a", count: 256) : "A!"
         credentials.save(password, profileID: profile.id, username: profile.username)
         _credentials = State(initialValue: credentials)
+        let client = RecordingMockSessionClient(path: ProcessInfo.processInfo.arguments.contains("-video-fixture") ? .video : .standard,
+            matchesViewport: ProcessInfo.processInfo.arguments.contains("-match-fixture"))
+        client.preferences = profile.sessionPreferences
+        _client = State(initialValue: client)
+        _run = State(initialValue: RemoteSessionRun(
+            request: profile, client: client, temporary: nil, usesSavedPassword: true,
+            authenticatedDigest: RemoteSessionRun.passwordDigest(password), isSaved: { _ in true },
+            savedPassword: { try credentials.password(profileID: $0.id, username: $0.username) },
+            commit: { profile, password in
+                if let password { credentials.save(password, profileID: profile.id, username: profile.username) }
+                return password != nil
+            }
+        ))
     }
 
     var body: some View {
         if closed {
             ContentUnavailableView(String(localized: "Connection Ended"), systemImage: "desktopcomputer")
         } else {
-            RemoteDesktopScreen(client: client, profile: Self.profile, credentials: credentials, fixture: client) {
-                client.disconnect()
+            RemoteDesktopScreen(client: client, profile: Self.profile, credentials: credentials, fixture: client, run: run,
+                                savePreferences: run.updatePreferences) {
+                run.close()
                 closed = true
             }
         }
     }
+}
+
+
+func fixtureArgument(_ name: String) -> String? {
+    let arguments = ProcessInfo.processInfo.arguments
+    guard arguments.contains("-ui-fixture"), let index = arguments.firstIndex(of: name) else { return nil }
+    return arguments.dropFirst(index + 1).first
+}
+
+@MainActor
+final class FixturePathSource: NetworkPathProviding {
+    let current: PathSnapshot
+    init() {
+        current = switch fixtureArgument("-path-fixture") {
+        case "wifi": .init(status: .satisfied, wifi: true)
+        case "cellular": .init(status: .satisfied, cellular: true, isExpensive: true)
+        case "expensive": .init(status: .satisfied, wifi: true, isExpensive: true)
+        default: .unknown
+        }
+    }
+}
+
+@MainActor
+final class FixtureBiometricAuthenticator: BiometricAuthenticating {
+    private weak var client: RecordingMockSessionClient?
+    private var token = UUID()
+
+    init(client: RecordingMockSessionClient) { self.client = client }
+
+    func method() -> AuthenticationMethod {
+        if fixtureArgument("-auth-fixture") == "unavailable" { return .unavailable }
+        return switch fixtureArgument("-biometry-fixture") {
+        case "touch": .touchID
+        case "passcode": .devicePasscode
+        default: .faceID
+        }
+    }
+
+    func authenticate(reason: String) async -> AuthenticationResult {
+        client?.record("auth")
+        let token = self.token
+        if fixtureArgument("-auth-fixture") == "delayed" {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return .cancelled }
+        }
+        guard self.token == token else { return .cancelled }
+        return switch fixtureArgument("-auth-fixture") {
+        case "failed": .failed
+        case "cancelled": .cancelled
+        case "unavailable": .unavailable
+        default: .success
+        }
+    }
+
+    func cancel() { token = UUID() }
 }

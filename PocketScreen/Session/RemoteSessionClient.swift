@@ -34,6 +34,13 @@ struct SessionSnapshot {
     let statistics: VNCSessionStatistics?
 }
 
+struct InputContext: Equatable, Sendable {
+    var isKeyWindow = false
+    var hasBlockingPresentation = false
+    var isSensitive = false
+    var epoch: UInt64 = 0
+}
+
 @MainActor
 protocol RemoteSessionClient: AnyObject {
     var state: RemoteConnectionState { get }
@@ -44,9 +51,24 @@ protocol RemoteSessionClient: AnyObject {
     var presentation: CanvasPresentation { get }
     var cursor: CanvasCursor { get }
     var framebufferSize: CGSize { get }
-    var performanceMode: ConnectionPerformanceMode { get }
-    var displaySizingMode: DisplaySizingMode { get }
-    @discardableResult func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool
+    var preferences: SessionPreferences { get }
+    var mediaStatus: MediaStatus { get }
+    var audioState: RemoteAudioState { get }
+    var clipboard: RemoteClipboard { get }
+    var lockSignal: LockSignal { get }
+    var termination: SessionTermination? { get }
+    var disconnectedBackdrop: CGImage? { get }
+    var allowsSavedPasswordEntry: Bool { get }
+    var failedRoute: RouteKind? { get }
+    @discardableResult func apply(_ preferences: SessionPreferences) -> Bool
+    func resumeRemoteAudio()
+    func releaseAllInput()
+    func inspectUnlockTarget() async -> UnlockTarget?
+    func checkDesktopAfterReturn()
+    func clearBackdrop()
+    func setPageAttached(_ attached: Bool)
+    func setInputContext(_ context: InputContext)
+    @discardableResult func retryHighPerformance() -> Bool
     func updateViewport(_ size: CGSize, scene: UIWindowScene?)
     func setCanvasActive(_ active: Bool)
     func confirmVisibleDesktop()
@@ -64,6 +86,17 @@ protocol RemoteSessionClient: AnyObject {
 }
 
 extension RemoteSessionClient {
+    var performanceMode: ConnectionPerformanceMode { preferences.performanceMode }
+    var displaySizingMode: DisplaySizingMode { preferences.displaySizingMode }
+
+    @discardableResult
+    func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool {
+        var value = preferences
+        value.performanceMode = performance
+        value.displaySizingMode = sizing
+        return apply(value)
+    }
+
     func scroll(at point: CGPoint, delta: CGPoint, phase: AppleScrollEvent.Phase) {
         scroll(at: point, delta: delta, phase: phase, momentum: .none, movePointer: true)
     }
@@ -71,63 +104,5 @@ extension RemoteSessionClient {
     func tapKey(_ keysym: UInt32) {
         key(keysym, down: true)
         key(keysym, down: false)
-    }
-}
-
-@MainActor
-struct RouteOrchestrator {
-    typealias Resolve = @Sendable (RouteCandidate, ContinuousClock.Instant) async throws -> RouteEndpoint
-    typealias Probe = @Sendable (RouteEndpoint, ContinuousClock.Instant) async throws -> RFBSecurityOffer
-    typealias Select = @Sendable (RFBSecurityOffer, SecurityMethodPreference) throws -> VNCSecurityPolicy
-
-    var resolve: Resolve = EndpointResolver().resolve
-    var probe: Probe = RFBPreflightClient().probe
-    var select: Select = { try $0.policy(for: $1) }
-
-    func connect(
-        _ profile: MacProfile,
-        isCurrent: () -> Bool,
-        password: () throws -> String,
-        handoff: (RouteEndpoint, VNCSecurityPolicy, String) async throws -> Void
-    ) async throws {
-        var attempted = Set<String>()
-        var lastError = SessionError.noRoute
-        var lanDenied = false
-        for candidate in RoutePlanner().candidates(for: profile) {
-            try checkCurrent(isCurrent)
-            if lanDenied {
-                guard case .address(let address) = candidate, address.kind == .tailscale else { continue }
-            }
-            let deadline = ContinuousClock.now.advanced(by: candidate.timeout)
-            let endpoint: RouteEndpoint
-            let offer: RFBSecurityOffer
-            do {
-                endpoint = try await resolve(candidate, deadline)
-                try checkCurrent(isCurrent)
-                guard attempted.insert(endpoint.addressKey).inserted else { continue }
-                offer = try await probe(endpoint, deadline)
-            } catch let error as SessionError where error.isTransportFailure {
-                lastError = error
-                if error == .permissionDenied {
-                    lanDenied = true
-                    attempted.removeAll()
-                }
-                continue
-            }
-            try checkCurrent(isCurrent)
-            let policy = try select(offer, profile.securityPreference)
-            let secret = try password()
-            try RFBSecurityOffer.validate(username: profile.username, password: secret, policy: policy)
-            try await handoff(endpoint, policy, secret)
-            try checkCurrent(isCurrent)
-            return
-        }
-        try checkCurrent(isCurrent)
-        throw lastError
-    }
-
-    private func checkCurrent(_ isCurrent: () -> Bool) throws {
-        try Task.checkCancellation()
-        guard isCurrent() else { throw CancellationError() }
     }
 }

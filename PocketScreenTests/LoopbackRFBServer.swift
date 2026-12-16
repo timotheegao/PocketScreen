@@ -15,6 +15,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var sendsFrames = true
         var extendedDesktop = false
         var loginWindow = false
+        var holdOffer = false
     }
 
     enum Input: Equatable {
@@ -91,6 +92,10 @@ final class LoopbackRFBServer: @unchecked Sendable {
         let version = try receive(12, from: client)
         recording.withLock { versions.append(version) }
         guard version == script.version.wireBytes() else { throw Fault.unexpectedInput }
+        if script.holdOffer {
+            _ = try receive(1, from: client)
+            throw Fault.unexpectedInput
+        }
         try send(Data([UInt8(script.securityTypes.count)] + script.securityTypes), to: client)
         if !script.servesDesktop {
             _ = try receive(1, from: client)

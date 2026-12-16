@@ -3,7 +3,7 @@ import SwiftUI
 struct ConnectionDetailsView: View {
     let client: any RemoteSessionClient
     let profile: MacProfile
-    let saveModes: (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void
+    let savePreferences: (SessionPreferences) throws -> Void
     let fit: () -> Void
     let disconnect: () -> Void
 
@@ -12,20 +12,22 @@ struct ConnectionDetailsView: View {
     @State private var metrics = PictureStatistics()
     @State private var performance: ConnectionPerformanceMode
     @State private var sizing: DisplaySizingMode
+    @State private var bandwidth: BandwidthPreference
     @State private var message: String?
     @State private var needsSave = false
     @State private var showTechnicalDetails = false
 
     init(client: any RemoteSessionClient, profile: MacProfile,
-         saveModes: @escaping (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void,
+         savePreferences: @escaping (SessionPreferences) throws -> Void,
          fit: @escaping () -> Void, disconnect: @escaping () -> Void) {
         self.client = client
         self.profile = profile
-        self.saveModes = saveModes
+        self.savePreferences = savePreferences
         self.fit = fit
         self.disconnect = disconnect
         _performance = State(initialValue: client.performanceMode)
         _sizing = State(initialValue: client.displaySizingMode)
+        _bandwidth = State(initialValue: client.preferences.bandwidthPreference)
     }
 
     var body: some View {
@@ -43,9 +45,24 @@ struct ConnectionDetailsView: View {
                     }
                     .accessibilityValue(sizing.title)
                     .accessibilityIdentifier("details.sizing")
-                    if performance != client.performanceMode || sizing != client.displaySizingMode || needsSave {
+                    Picker(String(localized: "Video Bitrate"), selection: $bandwidth) {
+                        ForEach(BandwidthPreference.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .accessibilityIdentifier("details.bitrate")
+                    LabeledContent(String(localized: "Requested Bitrate"), value: client.mediaStatus.resolved.title)
+                    LabeledContent(String(localized: "Current Video Profile"), value: client.mediaStatus.active?.title ?? "—")
+                        .accessibilityIdentifier("details.bitrateActive")
+                    if performance != client.performanceMode || sizing != client.displaySizingMode
+                        || bandwidth != client.preferences.bandwidthPreference {
                         Button(String(localized: "Apply Settings"), action: apply)
+                            .disabled(client.state != .connected)
                             .accessibilityIdentifier("details.apply")
+                    }
+                    if needsSave { Button(String(localized: "Try Saving Again"), action: persist) }
+                    if client.performanceMode == .autoHighPerformance && client.presentation.path == .standard
+                        && !client.lockSignal.isLocked {
+                        Button(String(localized: "Retry High Performance")) { client.retryHighPerformance() }
+                            .disabled(!client.isInputReady)
                     }
                     if let message {
                         Text(message).font(.footnote).foregroundStyle(.secondary)
@@ -53,6 +70,23 @@ struct ConnectionDetailsView: View {
                     Button(String(localized: "Fit to Screen"), action: fit).accessibilityIdentifier("details.fit")
                 } header: {
                     Text(String(localized: "Display Settings"))
+                }
+                Section {
+                    Toggle(String(localized: "Play Mac Audio"), isOn: immediate(\.playRemoteAudio))
+                        .accessibilityIdentifier("details.audio")
+                    LabeledContent(String(localized: "Mac Audio"), value: client.audioState.title)
+                    if client.audioState == .needsResume {
+                        Button(String(localized: "Resume Mac Audio")) { client.resumeRemoteAudio() }
+                    }
+                } footer: {
+                    Text("Mac audio plays even in Silent Mode and can mix with other apps.")
+                }
+                Section {
+                    Toggle(String(localized: "Automatically Receive Mac Clipboard"), isOn: immediate(\.autoReceiveClipboard))
+                        .accessibilityIdentifier("details.clipboard")
+                    if !client.clipboard.automaticAvailable { Text("Manual Clipboard Only").foregroundStyle(.secondary) }
+                } footer: {
+                    Text("New items copied on your Mac replace this device’s clipboard while you’re viewing the desktop. Items on this device are sent only when you tap Paste.")
                 }
                 Section {
                     Button(String(localized: "Optimize Unlocked Desktop")) {
@@ -94,20 +128,37 @@ struct ConnectionDetailsView: View {
         }
     }
 
+    private func immediate(_ field: WritableKeyPath<SessionPreferences, Bool>) -> Binding<Bool> {
+        Binding(get: { client.preferences[keyPath: field] }, set: { newValue in
+            var preferences = client.preferences
+            preferences[keyPath: field] = newValue
+            if client.apply(preferences) { persist() }
+        })
+    }
+
     private func apply() {
-        guard client.setModes(performance: performance, sizing: sizing) else {
+        var value = client.preferences
+        value.performanceMode = performance
+        value.displaySizingMode = sizing
+        value.bandwidthPreference = bandwidth
+        guard client.apply(value) else {
             message = String(localized: "Wait for your Mac to reconnect before applying these settings.")
             return
         }
+        persist()
+    }
+
+    private func persist() {
         do {
-            try saveModes(performance, sizing)
+            try savePreferences(client.preferences)
             needsSave = false
             message = nil
         } catch {
             needsSave = true
-            message = String(localized: "Display settings were applied. Try again to save them for this Mac.")
+            message = String(localized: "Saved for this session only. Try saving again.")
         }
     }
+
 }
 
 private struct PictureStatisticsSection: View {

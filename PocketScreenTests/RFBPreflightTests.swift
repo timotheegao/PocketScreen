@@ -69,6 +69,24 @@ struct RFBPreflightTests {
         }
     }
 
+    @Test func cancelWaitingForSecurityOfferClosesSocket() async throws {
+        let banner = ProtocolVersion.v3_8.wireBytes()
+        let server = try LoopbackRFBServer(scripts: [.init(fragments: [banner], holdOffer: true)])
+        let pending = Task { try await probe(server) }
+        defer { pending.cancel() }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while server.receivedVersions.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(server.receivedVersions == [banner])
+        pending.cancel()
+        await #expect(throws: CancellationError.self) { try await pending.value }
+        while !server.didClose && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(server.didClose)
+    }
+
     private func probe(_ server: LoopbackRFBServer) async throws -> RFBSecurityOffer {
         try await RFBPreflightClient().probe(RouteEndpoint(kind: .lan, host: "127.0.0.1", port: server.port),
                                              deadline: ContinuousClock.now.advanced(by: .seconds(2)))
