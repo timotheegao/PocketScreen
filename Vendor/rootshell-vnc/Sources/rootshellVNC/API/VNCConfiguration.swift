@@ -165,6 +165,10 @@ public struct VNCConfiguration: Sendable {
     /// below the full profile's 20 Mbps floor, with a 6 Mbps ceiling.
     public var highPerformanceBandwidth: AppleMediaBandwidthProfile
 
+    /// Optional pixel budget for the full profile, applied at offer time.
+    /// A nil budget preserves the host's unconditional selection.
+    public var fullBandwidthPixelLimit: Int?
+
     /// Host-supplied factory for the connection carrying the RFB byte stream
     /// (an SSH direct-tcpip channel, a tssh tunnel, ...). `nil` uses a direct
     /// TCP connection.

@@ -22,6 +22,7 @@ final class PocketScreenUITests: XCTestCase {
         name.typeText("Office Mac")
         let username = app.textFields["editor.username"]
         username.tap()
+        let submitting = ContinuousClock.now
         username.typeText("office\n")
         XCTAssertTrue(app.secureTextFields["editor.password"].exists)
         XCTAssertTrue(app.switches["editor.remember"].exists)
@@ -32,6 +33,7 @@ final class PocketScreenUITests: XCTestCase {
         // Let the sheet settle after submitting the username before locating the address row.
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+        XCTAssertLessThan(submitting.duration(to: .now), .seconds(15), "Keyboard dismissal stalled")
         for _ in 0..<8 {
             let top = nav.frame.maxY + 12
             let bottom = keyboard.exists ? keyboard.frame.minY - 12 : app.frame.maxY - 12
@@ -700,6 +702,32 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(app.buttons[copy("添加第一台 Mac", "Add Your First Mac")].waitForExistence(timeout: 5))
     }
 
+    func testPhysical5KGuidanceAndToolbarTargets() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-display-fixture", "5k"]
+        launch(app)
+        let status = app.buttons["remote.status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        let hide = app.buttons[copy("收起控制栏", "Hide Controls")]
+        let buttons = [status, app.buttons["remote.audio"], app.buttons["remote.mode"], app.buttons["remote.keyboard"],
+                       app.buttons["remote.unlock"], app.buttons[copy("更多操作", "More Actions")], hide]
+        for button in buttons {
+            XCTAssertTrue(button.isHittable)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        }
+        hide.tap()
+        XCTAssertFalse(app.buttons["remote.keyboard"].exists)
+        attachScreenshot("Collapsed Controls")
+        app.buttons[copy("展开控制栏", "Show Controls")].tap()
+        XCTAssertTrue(app.buttons["remote.keyboard"].isHittable)
+        status.tap()
+        let hint = app.staticTexts["details.largeDisplay"]
+        reveal(hint, in: app)
+        XCTAssertTrue(hint.label.contains("30 fps") && hint.label.contains("60 fps") && hint.label.contains("2× Retina"))
+        attachScreenshot("5K Guidance")
+    }
+
     func testMacAudioToggleAndBitrateSettings() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-audio-fixture", "mutedRouteLost"]
@@ -756,6 +784,7 @@ final class PocketScreenUITests: XCTestCase {
         app.buttons[copy("完成", "Done")].tap()
         XCTAssertFalse(app.buttons["remote.reconnect"].exists)
         XCTAssertFalse(app.buttons["remote.back"].exists)
+        attachScreenshot("Display Handoff")
         let highPerformance = copy("高性能", "High Performance")
         XCTAssertTrue(app.buttons["remote.status"].wait(for: \.label, toEqual: highPerformance, timeout: 6))
         XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))

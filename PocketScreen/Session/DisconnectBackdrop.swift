@@ -22,7 +22,7 @@ enum DisconnectBackdrop: @unchecked Sendable {
         }
     }
 
-    func render() -> CGImage? {
+    func render(software: Bool = false) -> CGImage? {
         let input: CIImage
         let region: CGRect
         switch self {
@@ -41,6 +41,7 @@ enum DisconnectBackdrop: @unchecked Sendable {
             .transformed(by: .init(scaleX: scale, y: scale))
         let blurred = scaled.clampedToExtent().applyingGaussianBlur(sigma: 12).cropped(to: scaled.extent)
         let shade = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.45)).cropped(to: scaled.extent)
-        return CIContext().createCGImage(shade.composited(over: blurred), from: scaled.extent)
+        let context = CIContext(options: [.useSoftwareRenderer: software, .cacheIntermediates: false])
+        return context.createCGImage(shade.composited(over: blurred), from: scaled.extent)
     }
 }

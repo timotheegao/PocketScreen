@@ -50,6 +50,7 @@ protocol RemoteSessionClient: AnyObject {
     var diagnostics: SessionDiagnostics? { get }
     var presentation: CanvasPresentation { get }
     var cursor: CanvasCursor { get }
+    var remotePointer: CGPoint? { get }
     var framebufferSize: CGSize { get }
     var preferences: SessionPreferences { get }
     var mediaStatus: MediaStatus { get }

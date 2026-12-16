@@ -92,7 +92,9 @@ enum ProbeSocket {
         private var terminal: Result<Value, Error>?
 
         init(_ endpoint: NWEndpoint) {
-            connection = NWConnection(to: endpoint, using: .tcp)
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            connection = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
         }
 
         func start(

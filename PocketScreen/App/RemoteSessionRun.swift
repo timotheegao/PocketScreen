@@ -86,7 +86,10 @@ final class RemoteSessionRun: Identifiable {
             do { try await Task.sleep(for: grace) } catch { return }
             self?.clearOpportunity()
         }
-        retry(.foreground)
+        // Scene activation and the terminal state can arrive in the same
+        // SwiftUI pass. Consume the loss before publishing a recovery card.
+        if self.phase == .live { sessionDidChange() }
+        else { retry(.foreground) }
     }
 
     func sessionDidChange() {

@@ -100,11 +100,16 @@ final class RootshellSessionClient: RemoteSessionClient {
     }
     var snapshot: CGImage? { session?.currentImage }
 
+    var remotePointer: CGPoint? {
+        guard let point = session?.remoteCursorPosition, presentation.region.contains(point) else { return nil }
+        return CGPoint(x: point.x - presentation.region.minX, y: point.y - presentation.region.minY)
+    }
+
     var cursor: CanvasCursor {
         let cursor = session?.remoteCursor
         return CanvasCursor(image: cursor?.image, shape: cursor?.shapePath,
                             hotspot: CGPoint(x: cursor?.hotspotX ?? 0, y: cursor?.hotspotY ?? 0),
-                            hidden: session?.remoteCursorPresence == .hidden)
+                            hidden: session?.remoteCursorPresence == .hidden || session?.activeCursorRendering == .server)
     }
 
     func layoutFramebuffer(in bounds: CGRect, scale: CGFloat) {
@@ -322,6 +327,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         config.videoQualityMode = plan.adaptive ? .adaptive : .standard
         config.displaySizingMode = plan.sizing == .matchClient ? .matchClient : .remoteDisplay
         config.highPerformanceBandwidth = plan.bandwidth == .full ? .full : .constrained
+        config.fullBandwidthPixelLimit = plan.fullBandwidthPixelLimit
         config.enableRemoteAudio = plan.receivesAudio
         config.syncVideoToRemoteAudio = false
         active.setRemoteAudioPlaybackAllowed(false)
@@ -342,6 +348,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             let adaptive = active.configuration.videoQualityMode == .adaptive
             let draft = plan(value, forceStandard: lockIndicated || (!modesChanged && !adaptive), route: endpoint.kind)
             let sameBandwidth = (active.configuration.highPerformanceBandwidth == .full) == (draft.bandwidth == .full)
+                && active.configuration.fullBandwidthPixelLimit == draft.fullBandwidthPixelLimit
             let needsRestart = sizingChanged || draft.adaptive != adaptive
                 || (bandwidthChanged && adaptive && !sameBandwidth)
             if needsRestart, !reconnect(active, preferences: value, forceStandard: !draft.adaptive) { return false }
@@ -383,10 +390,11 @@ final class RootshellSessionClient: RemoteSessionClient {
             active?.setRemoteAudioPlaybackAllowed($0)
         }
         if next != audioState { audioState = next }
-        let srpOnly = active.map { SecurityType.offersAppleSRPWithoutMacTypes($0.getDiagnostics().offeredSecurityTypes) } ?? false
         let activeBandwidth: ResolvedBandwidth? = video
-            ? (active?.configuration.highPerformanceBandwidth == .full || srpOnly ? .full : .constrained) : nil
-        let status = MediaStatus(requested: preferences.bandwidthPreference, resolved: mediaStatus.resolved,
+            ? (active?.activeVideoBandwidth == .constrained ? .constrained : .full) : nil
+        let resolved = preferences.bandwidthPreference == .auto && active?.configuration.fullBandwidthPixelLimit != nil
+            ? activeBandwidth ?? mediaStatus.resolved : mediaStatus.resolved
+        let status = MediaStatus(requested: preferences.bandwidthPreference, resolved: resolved,
                                  active: activeBandwidth)
         if status != mediaStatus { mediaStatus = status }
     }
@@ -586,7 +594,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         retiring = nil
         let plan = plan(preferences, forceStandard: lockIndicated, route: endpoint.kind)
         mediaStatus.resolved = plan.bandwidth
-        let configuration = VNCConfiguration(
+        var configuration = VNCConfiguration(
             enableHighPerformanceMode: plan.adaptive,
             videoQualityMode: plan.adaptive ? .adaptive : .standard,
             highPerformanceBandwidth: plan.bandwidth == .full ? .full : .constrained,
@@ -596,6 +604,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             remoteSystem: .mac, targetFrameRate: 60, enableProtocolTrace: false,
             reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0), securityPolicy: policy
         )
+        configuration.fullBandwidthPixelLimit = plan.fullBandwidthPixelLimit
         let session = VNCSession(configuration: configuration)
         session.setRemoteAudioPlaybackAllowed(false)
         self.session = session
@@ -701,11 +710,14 @@ final class RootshellSessionClient: RemoteSessionClient {
     }
 
     private func captureBackdrop(_ old: VNCSession) {
-        guard canvasActive, let frame = DisconnectBackdrop(session: old, presentation: presentation) else { return }
+        guard let frame = DisconnectBackdrop(session: old, presentation: presentation) else { return }
         clearBackdrop()
         let token = backdropToken
+        // A suspended connection may report EOF before the next foreground
+        // notification. Never issue GPU work while the canvas is inactive.
+        let background = !canvasActive
         backdropTask = Task { [weak self] in
-            let image = await Task.detached(priority: .utility) { frame.render() }.value
+            let image = await Task.detached(priority: .utility) { frame.render(software: background) }.value
             guard !Task.isCancelled, let self, self.backdropToken == token, !self.isInputReady else { return }
             self.disconnectedBackdrop = image
         }
@@ -725,11 +737,9 @@ final class RootshellSessionClient: RemoteSessionClient {
             if reason != nil, reason != .user, reason != .superseded { captureBackdrop(old) }
             releaseInput(old)
             if old.connectionState.isConnected {
-                let flush = Task { await old.flushPendingInput() }
                 retiring = Task {
-                    try? await Task.sleep(for: .milliseconds(200))
+                    await old.drainRetiringInput()
                     old.disconnect()
-                    flush.cancel()
                 }
             } else {
                 old.disconnect()

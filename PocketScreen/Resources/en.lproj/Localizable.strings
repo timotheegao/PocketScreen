@@ -340,3 +340,5 @@
 "Sent to Mac" = "Sent to Mac";
 "Paste sent to Mac" = "Paste sent to Mac";
 "Mac clipboard copied" = "Mac clipboard copied";
+"On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Constrained above 4K." = "On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Constrained above 4K.";
+"Optimizing Display…" = "Optimizing Display…";

@@ -103,12 +103,14 @@ struct MacEditorView: View {
                 .accessibilityIdentifier("editor.username")
                 .focused($accountFocus, equals: .username)
                 .submitLabel(quick ? .next : .done)
-                .onSubmit { accountFocus = quick ? .password : nil }
+                // Done already resigns the field. A second focus change while
+                // the form sheet is following the keyboard can restart layout.
+                .onSubmit { if quick { accountFocus = .password } }
             SecureField(model.hasSavedPassword(profile) ? String(localized: "Replace Saved Password") : String(localized: "Mac Login Password"), text: $password)
                 .textContentType(.password)
                 .accessibilityIdentifier("editor.password")
                 .focused($accountFocus, equals: .password)
-                .onSubmit { accountFocus = nil }
+                .submitLabel(.done)
             if !quick { rememberPassword }
         } header: {
             Text(quick ? String(localized: "Mac Sign-In") : String(localized: "Name & Sign-In"))

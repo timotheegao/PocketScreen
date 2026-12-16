@@ -16,6 +16,8 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var extendedDesktop = false
         var loginWindow = false
         var holdOffer = false
+        var firstFrameGate: DispatchSemaphore?
+        var cursorPosition: (UInt16, UInt16)?
     }
 
     enum Input: Equatable {
@@ -29,6 +31,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "PocketScreenTests.RFB")
     private let recording = NSLock()
     private var inputs: [Input] = []
+    private var pointerArrivals: [UInt64] = []
     private var versions: [Data] = []
     private var clientClosed = false
 
@@ -69,6 +72,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
     }
 
     var observedInputs: [Input] { recording.withLock { inputs } }
+    var receivedPointerTimes: [UInt64] { recording.withLock { pointerArrivals } }
     var receivedVersions: [Data] { recording.withLock { versions } }
     var didClose: Bool { recording.withLock { clientClosed } }
 
@@ -162,6 +166,15 @@ final class LoopbackRFBServer: @unchecked Sendable {
             case 3:
                 _ = try receive(9, from: client)
                 requestedFrames += 1
+                if requestedFrames == 1, let gate = script.firstFrameGate,
+                   gate.wait(timeout: .now() + 5) == .timedOut { throw Fault.system(ETIMEDOUT) }
+                if requestedFrames == 2, let (x, y) = script.cursorPosition {
+                    var update = Data([0, 0, 0, 1])
+                    withUnsafeBytes(of: x.bigEndian) { update.append(contentsOf: $0) }
+                    withUnsafeBytes(of: y.bigEndian) { update.append(contentsOf: $0) }
+                    update.append(contentsOf: [0, 0, 0, 0, 0, 0, 4, 76]) // Apple 1100
+                    try send(update, to: client)
+                }
                 if script.loginWindow && requestedFrames == 2 { try sendLoginWindow(true, to: client) }
                 if script.sendsFrames, requestedFrames <= 2 { try sendFrame(to: client, resize: requestedFrames == 2, extendedDesktop: script.extendedDesktop) }
             case 4:
@@ -174,7 +187,11 @@ final class LoopbackRFBServer: @unchecked Sendable {
                 }
             case 5:
                 let body = try receive(5, from: client)
-                recording.withLock { inputs.append(.pointer(body[0], word(body, at: 1), word(body, at: 3))) }
+                let now = DispatchTime.now().uptimeNanoseconds
+                recording.withLock {
+                    pointerArrivals.append(now)
+                    inputs.append(.pointer(body[0], word(body, at: 1), word(body, at: 3)))
+                }
             case 251:
                 let header = try receive(7, from: client)
                 _ = try receive(Int(header[5]) * 16, from: client)

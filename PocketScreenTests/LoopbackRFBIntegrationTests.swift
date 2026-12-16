@@ -1,3 +1,4 @@
+import RFBTransport
 import UIKit
 import CoreGraphics
 import Foundation
@@ -378,5 +379,195 @@ struct LoopbackRFBIntegrationTests {
         context.draw(crop, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         guard let bytes = context.data else { return nil }
         return Array(UnsafeBufferPointer(start: bytes.assumingMemoryBound(to: UInt8.self), count: 3))
+    }
+}
+
+extension LoopbackRFBIntegrationTests {
+    @Test func repeatedSwitchKeepsPixelsUntilFirstReplacementAndReleasesResources() async throws {
+        final class Retired {
+            weak var client: RootshellSessionClient?
+            weak var layer: CALayer?
+            weak var canvas: RemoteCanvas?
+            weak var peer: LoopbackRFBServer?
+        }
+        func exercise() async throws -> Retired {
+            let gate = DispatchSemaphore(value: 0)
+            let script = LoopbackRFBServer.Script(fragments: [ProtocolVersion.v3_8.wireBytes()], servesDesktop: true,
+                                                  firstFrameGate: gate, cursorPosition: (41, 25))
+            let (server, client, profile) = try configuredSession(replacements: [script])
+            let canvas = RemoteCanvas(client: client)
+            let retired = Retired()
+            retired.peer = server
+            retired.client = client
+            retired.canvas = canvas
+            defer {
+                gate.signal()
+                canvas.detach()
+                client.disconnect()
+            }
+            try await client.connect(to: profile) { "fixture" }
+            try await waitUntil { client.framebufferSize.width == 192 && client.snapshot?.width == 192 }
+            canvas.frame.size = CGSize(width: 384, height: 192)
+            canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0, allowsInput: true,
+                             generation: client.attemptGeneration, onInteraction: {})
+            canvas.layoutIfNeeded()
+            let original = try #require(client.framebufferLayer)
+            retired.layer = original
+            let pixel = try #require(client.snapshot.flatMap { rgb($0, x: 20, y: 20) })
+            try #require(client.setModes(performance: .standard, sizing: .physical))
+            try await waitUntil { client.state == .connected && server.receivedVersions.count == 3 }
+            canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0, allowsInput: false,
+                             generation: client.attemptGeneration, onInteraction: {})
+            #expect(!client.isInputReady)
+            #expect(client.framebufferLayer === original)
+            #expect(original.superlayer?.superlayer === canvas.layer)
+            #expect(client.snapshot.flatMap { rgb($0, x: 20, y: 20) } == pixel)
+            #expect(client.disconnectedBackdrop == nil)
+            gate.signal()
+            try await waitUntil { client.isInputReady && client.remotePointer == CGPoint(x: 41, y: 25) }
+            #expect(client.framebufferLayer === original)
+            return retired
+        }
+        let start = ContinuousClock.now
+        var retired: [Retired] = []
+        for _ in 0..<20 { retired.append(try await exercise()) }
+        try await waitUntil {
+            retired.allSatisfy { $0.client == nil && $0.layer == nil && $0.canvas == nil && $0.peer == nil }
+        }
+        print("Session switches=\(retired.count) released=\(retired.count * 4) elapsed=\(start.duration(to: .now))")
+    }
+
+    @Test func localHoverCoalescesAndReachesTCPAt120Hz() async throws {
+        let (server, client, profile) = try configuredSession()
+        let canvas = RemoteCanvas(client: client)
+        defer {
+            canvas.detach()
+            canvas.removeFromSuperview()
+            client.disconnect()
+        }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.framebufferSize.width == 192 && client.isInputReady }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        canvas.frame.size = CGSize(width: 384, height: 192)
+        window.addSubview(canvas)
+        canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0, allowsInput: true,
+                         generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+        let cursor = try #require(canvas.layer.sublayers?.dropFirst().first)
+        var starts: [UInt64] = []
+        var local: [Double] = []
+        let clock = ContinuousClock.now
+        for i in 1...120 {
+            let due = clock + .nanoseconds((i - 1) * 1_000_000_000 / 120)
+            try await Task.sleep(until: due, tolerance: .microseconds(100), clock: .continuous)
+            let start = DispatchTime.now().uptimeNanoseconds
+            starts.append(start)
+            canvas.updateHover(at: CGPoint(x: i * 2 - 1, y: 20), active: true)
+            let target = CGPoint(x: i * 2, y: 20)
+            canvas.updateHover(at: target, active: true)
+            let position = cursor.position
+            local.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            #expect(position == target)
+            canvas.flushMotion()
+        }
+        await client.flushInput()
+        try await waitUntil { server.receivedPointerTimes.count >= starts.count }
+        let arrivals = server.receivedPointerTimes
+        #expect(server.observedInputs == (1...120).map { .pointer(0, UInt16($0), 10) })
+        let tcp = zip(starts, arrivals).map { (Double($1) - Double($0)) / 1e6 }.sorted()
+        local.sort()
+        let hz = 119e9 / Double(starts[119] - starts[0])
+        print("Hover samples=240 hz=\(hz) writes=\(arrivals.count) local_ms=\(local[59]),\(local[113]) tcp_ms=\(tcp[59]),\(tcp[113])")
+        #expect(local[113] < 1000.0 / 120)
+        #expect(tcp[113] < 1000.0 / 60)
+    }
+
+    @Test func backgroundLossPreservesBackdropAndRetriesOnceOnActivation() async throws {
+        let banner = [ProtocolVersion.v3_8.wireBytes()]
+        let (server, client, profile) = try configuredSession(closeOnReturn: true, replacements: [
+            .init(fragments: banner), .init(fragments: banner, servesDesktop: true)
+        ])
+        let run = RemoteSessionRun(request: profile, client: client, temporary: "fixture", usesSavedPassword: false,
+                                   isSaved: { _ in false }, savedPassword: { _ in nil }, commit: { _, _ in false })
+        defer { run.close() }
+        run.pageAttached = true
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.framebufferSize.width == 192 && client.isInputReady }
+        let generation = client.attemptGeneration
+        client.setCanvasActive(false)
+        run.setScene(.background)
+        client.setCanvasActive(true)
+        run.setScene(.active)
+        #expect(client.isInputReady && client.attemptGeneration == generation && server.receivedVersions.count == 2)
+        client.tapKey(0xff0d)
+        client.setCanvasActive(false)
+        run.setScene(.background)
+        try await waitUntil { client.state == .disconnected && client.disconnectedBackdrop != nil }
+        client.setCanvasActive(true)
+        run.setScene(.active)
+        #expect(run.phase == .dialing)
+        #expect(client.disconnectedBackdrop != nil)
+        try await waitUntil { run.phase == .live && client.isInputReady }
+        #expect(server.receivedVersions.count == 4)
+        #expect(client.disconnectedBackdrop == nil && run.issue == nil)
+    }
+}
+
+extension LoopbackRFBIntegrationTests {
+    @Test func drainsOrderedUDPKeyframeBurst() async throws {
+        let receiver = socket(AF_INET, SOCK_DGRAM, 0)
+        try #require(receiver >= 0)
+        let channel = PosixUDPChannel(adoptingConnectedDescriptor: receiver, label: "loopback")
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            await channel.close()
+        }
+        defer { timeout.cancel(); Task { await channel.close() } }
+        var destination = sockaddr_in()
+        destination.sin_family = sa_family_t(AF_INET)
+        destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destination.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &destination) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(receiver, $0, length) == 0 && getsockname(receiver, $0, &length) == 0
+            }
+        }
+        try #require(bound)
+        func size() -> Int32 {
+            var bytes: Int32 = 0
+            var count = socklen_t(MemoryLayout<Int32>.size)
+            _ = getsockopt(receiver, SOL_SOCKET, SO_RCVBUF, &bytes, &count)
+            return bytes
+        }
+        let original = size()
+        try await channel.start()
+        let actual = size()
+        #expect(actual >= original)
+        let sender = socket(AF_INET, SOCK_DGRAM, 0)
+        try #require(sender >= 0)
+        defer { Darwin.close(sender) }
+        let connected = withUnsafePointer(to: &destination) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(sender, $0, length) }
+        }
+        try #require(connected == 0)
+        let count = 1024
+        let start = ContinuousClock.now
+        var bytes = [UInt8](repeating: 0, count: 1200)
+        for id in 0..<count {
+            bytes[0] = UInt8(id >> 8)
+            bytes[1] = UInt8(truncatingIfNeeded: id)
+            let sent = bytes.withUnsafeBytes { Darwin.send(sender, $0.baseAddress, $0.count, 0) }
+            guard sent == bytes.count else { throw LoopbackRFBServer.Fault.system(errno) }
+        }
+        var ids: [Int] = []
+        while ids.count < count {
+            let batch = try await channel.receiveDatagramBatch()
+            ids += batch.map { Int($0.data[0]) * 256 + Int($0.data[1]) }
+        }
+        #expect(ids == Array(0..<count))
+        print("UDP SO_RCVBUF=\(original)->\(actual) packets=\(ids.count) size=1200 elapsed=\(start.duration(to: .now))")
+        await channel.close()
     }
 }

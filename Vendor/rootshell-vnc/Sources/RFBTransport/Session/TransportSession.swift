@@ -564,6 +564,8 @@ public actor TransportSession {
     /// Fixed per connection: a live stream answers a new media request with a
     /// re-key, not a new offer, so changing it takes a reconnect.
     public let appleMediaBandwidthProfile: AppleMediaBandwidthProfile
+    private let fullBandwidthPixelLimit: Int?
+    private var offeredBandwidthProfile: AppleMediaBandwidthProfile?
     // NOTE (2026-07-12): do NOT scale the initial advertised capacity by
     // framebuffer area. The server ignores the RCTL estimate while sending its
     // bootstrap IRAP, but the reduced value still leaks into
@@ -979,6 +981,7 @@ public actor TransportSession {
         requestsVirtualDisplays: Bool = false,
         appleMediaTilesPerFrameOverride: UInt64? = nil,
         appleMediaBandwidthProfile: AppleMediaBandwidthProfile = .full,
+        fullBandwidthPixelLimit: Int? = nil,
         serverRendersCursor: Bool = false,
         connection: (any RFBConnection)? = nil,
         datagramProvider: AppleMediaDatagramProvider? = nil,
@@ -989,6 +992,7 @@ public actor TransportSession {
         self.runtimeEnvironment = environment
         self.appleMediaTilesPerFrameOverride = appleMediaTilesPerFrameOverride
         self.appleMediaBandwidthProfile = appleMediaBandwidthProfile
+        self.fullBandwidthPixelLimit = fullBandwidthPixelLimit
         #if DEBUG
         self.appleMediaDecodedRTPDumpPath = VNCDiagnostics.value(
             for: "ROOTSHELL_VNC_DUMP_DECODED_RTP", environment: environment)
@@ -6404,6 +6408,10 @@ public actor TransportSession {
     private func sendAppleMediaServerConfigurationIfNeeded() async throws {
         guard !sentAppleMediaServerConfiguration else { return }
 
+        // Pin the mode before building either offer. Later geometry changes
+        // cannot silently change the RTP format or the rate controller.
+        offeredBandwidthProfile = effectiveAppleMediaBandwidthProfile
+        if offeredBandwidthProfile == .constrained { activeAppleMediaTilesPerFrame = 1 }
         let configuration = try appleMediaServerConfigurationMessage()
         if rateControlEnabled, appleMediaRateController == nil {
             appleMediaRateController = makeAppleMediaRateController()
@@ -8449,10 +8457,13 @@ public actor TransportSession {
     }
 
     /// wayshare is not a Mac: it keeps mode 7 and its four strips.
-    private var effectiveAppleMediaBandwidthProfile: AppleMediaBandwidthProfile {
-        SecurityType.offersAppleSRPWithoutMacTypes(stateMachine.offeredSecurityTypes)
-            ? .full
-            : appleMediaBandwidthProfile
+    package var effectiveAppleMediaBandwidthProfile: AppleMediaBandwidthProfile {
+        if let offeredBandwidthProfile { return offeredBandwidthProfile }
+        if SecurityType.offersAppleSRPWithoutMacTypes(stateMachine.offeredSecurityTypes) { return .full }
+        return appleMediaBandwidthProfile.limited(
+            to: fullBandwidthPixelLimit,
+            width: appleMediaDisplayInfos.first?.width ?? UInt32(fbWidth),
+            height: appleMediaDisplayInfos.first?.height ?? UInt32(fbHeight))
     }
 
     private func makeAppleMediaRateController() -> AppleMediaRateController {

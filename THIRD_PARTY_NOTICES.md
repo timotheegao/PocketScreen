@@ -29,3 +29,6 @@ PocketScreen 1.3 includes the following MIT-licensed changes to the vendored sou
 - `AppleRemoteAudioPlayer.swift` describes mode 8 as 48 kHz stereo AAC-ELD without SBR, gates playback on its audio queue, reports playback phase and renderer diagnostics, and flushes and deactivates on mute or stop. `AppleRemoteAudioRTP.swift` documents the negotiated profile.
 - `VNCSession.swift` forwards playback permission and state, exposes tagged Apple clipboard replies, and fences callbacks and late transport setup.
 - `TransportSession.swift` closes a canceled transport that finishes connecting before handshake or authentication.
+- `PosixUDPChannel.swift` probes receive buffer sizes, publishes ordered batches during sustained reads, and defers descriptor closure until the read source cancels.
+- `AppleMediaBandwidthProfile.swift`, `VNCConfiguration.swift` and `TransportSession.swift` support an optional pixel budget for the Full profile. The transport fixes the profile and tile count at the offer. `VNCSession.swift` reports the effective profile and uses it for frame geometry and recovery.
+- `FramebufferRenderer.swift`, `StandardFramebufferPipeline.swift` and `VNCSession.swift` forward Apple cursor positions separately from cursor shapes. `VNCSession.swift` also exposes bounded input draining and keeps only the latest unconsumed single-source frame.

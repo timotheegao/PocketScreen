@@ -11,6 +11,8 @@ struct MediaStatus: Equatable {
 }
 
 enum MediaPolicy {
+    static let fullProfilePixelBudget = 3840 * 2160
+
     static func resolve(_ preference: BandwidthPreference, route: RouteKind, path: PathSnapshot) -> ResolvedBandwidth {
         switch preference {
         case .auto: route == .tailscale || path.isExpensive ? .constrained : .full
@@ -23,6 +25,7 @@ enum MediaPolicy {
         let adaptive: Bool
         let sizing: DisplaySizingMode
         let bandwidth: ResolvedBandwidth
+        let fullBandwidthPixelLimit: Int?
         var receivesAudio: Bool { adaptive }
     }
 
@@ -31,6 +34,8 @@ enum MediaPolicy {
     ) -> Plan {
         Plan(adaptive: preferences.performanceMode == .autoHighPerformance && !forceStandard,
              sizing: preferences.displaySizingMode,
-             bandwidth: resolve(preferences.bandwidthPreference, route: route, path: path))
+             bandwidth: resolve(preferences.bandwidthPreference, route: route, path: path),
+             fullBandwidthPixelLimit: preferences.displaySizingMode == .physical
+                 && preferences.bandwidthPreference == .auto ? fullProfilePixelBudget : nil)
     }
 }

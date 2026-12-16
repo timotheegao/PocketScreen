@@ -70,6 +70,7 @@
 		D59B99CE1443422F57A8114F /* RoutePlannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EFB59D36B16DE7066A9257 /* RoutePlannerTests.swift */; };
 		D9353A8D25C84A9153D65A87 /* KeychainCredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9DE0740BC51DA68C06A2A91 /* KeychainCredentialStoreTests.swift */; };
 		E29DD7888AE8C1E46A4F986D /* RootshellSessionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ECFA4DF2C2DDDE1D3D24507 /* RootshellSessionClient.swift */; };
+		E5EB1A7C1D178C3AB61C948E /* VideoLatencyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 044C31D2CCE664B3A4DF80A2 /* VideoLatencyTests.swift */; };
 		E6DFC905BE2766E5C3804219 /* KeyboardAccessoryBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB5A46BB3792598AB0F44612 /* KeyboardAccessoryBar.swift */; };
 		EA51C6B3A4E1FB2941784425 /* RemoteClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 762ABB46A79E27E6D63005E7 /* RemoteClipboard.swift */; };
 		F26A0AE0E544ED745A3A0208 /* RemoteKeyboardResponderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4085F82427A489EDF54E538B /* RemoteKeyboardResponderView.swift */; };
@@ -100,6 +101,7 @@
 		01E125FD46225E0676AD0E29 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		01FDD3BF8D71D12CC7EC828E /* RemoteDesktopScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopScreen.swift; sourceTree = "<group>"; };
 		0368EAA33B67AB7B199C4EF8 /* MediaPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPolicyTests.swift; sourceTree = "<group>"; };
+		044C31D2CCE664B3A4DF80A2 /* VideoLatencyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoLatencyTests.swift; sourceTree = "<group>"; };
 		0737C28F1F7EEFF465B2652D /* swift-collections.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "swift-collections.txt"; sourceTree = "<group>"; };
 		0764682198DF5EE10EFBF0F9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		096AE7BE6A22F1E6992FFF92 /* RFBPreflightClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RFBPreflightClient.swift; sourceTree = "<group>"; };
@@ -207,6 +209,7 @@
 				E9EFB59D36B16DE7066A9257 /* RoutePlannerTests.swift */,
 				1F42ABA98B48AF160C969515 /* TouchMotionTests.swift */,
 				8944C44C76938D1455BEC15E /* UnlockSequencerTests.swift */,
+				044C31D2CCE664B3A4DF80A2 /* VideoLatencyTests.swift */,
 				EB1B37DEA69EE26698D474F9 /* ViewportTransformTests.swift */,
 			);
 			path = PocketScreenTests;
@@ -585,6 +588,7 @@
 				D59B99CE1443422F57A8114F /* RoutePlannerTests.swift in Sources */,
 				C1AABBFA72513A38ECE7C664 /* TouchMotionTests.swift in Sources */,
 				65923376A107A62B117AC66B /* UnlockSequencerTests.swift in Sources */,
+				E5EB1A7C1D178C3AB61C948E /* VideoLatencyTests.swift in Sources */,
 				7B3DF8FC85605ED4A4EA31CA /* ViewportTransformTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -678,7 +682,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -739,7 +743,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;

@@ -19,6 +19,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
         let resizedWidth: UInt16?
         let resizedHeight: UInt16?
         let cursorUpdate: RemoteCursorUpdate?
+        let cursorPosition: CGPoint?
         let issues: [String]
         let slowRenderDiagnostic: String?
     }
@@ -34,6 +35,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
         let resizedWidth: UInt16?
         let resizedHeight: UInt16?
         let cursorUpdate: RemoteCursorUpdate?
+        let cursorPosition: CGPoint?
         let issues: [String]
         let slowRenderDiagnostic: String?
         let hasPendingSurface: Bool
@@ -503,6 +505,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
             rects: rects)
         if result.resizedWidth != nil
             || result.cursorUpdate != nil
+            || result.cursorPosition != nil
             || !result.issues.isEmpty
             || slowDiagnostic != nil {
             onSideEffects(SideEffects(
@@ -512,6 +515,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
                 resizedWidth: result.resizedWidth,
                 resizedHeight: result.resizedHeight,
                 cursorUpdate: result.cursorUpdate,
+                cursorPosition: result.cursorPosition,
                 issues: result.issues,
                 slowRenderDiagnostic: slowDiagnostic))
         }
@@ -587,6 +591,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
                 resizedWidth: result.resizedWidth,
                 resizedHeight: result.resizedHeight,
                 cursorUpdate: result.cursorUpdate,
+                cursorPosition: result.cursorPosition,
                 issues: result.issues,
                 slowRenderDiagnostic: nil,
                 hasPendingSurface: false,
@@ -666,6 +671,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
             resizedWidth: result.resizedWidth,
             resizedHeight: result.resizedHeight,
             cursorUpdate: result.cursorUpdate,
+            cursorPosition: result.cursorPosition,
             issues: result.issues,
             slowRenderDiagnostic: slowDiagnostic,
             hasPendingSurface: hasPendingSurface,

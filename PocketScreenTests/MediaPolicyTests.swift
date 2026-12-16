@@ -1,3 +1,4 @@
+@testable import RFBTransport
 import Testing
 @testable import rootshellVNC
 @testable import PocketScreen
@@ -37,5 +38,26 @@ struct MediaPolicyTests {
         settings.displaySizingMode = .matchClient
         settings.performanceMode = .standard
         #expect(!MediaPolicy.plan(settings, route: .lan, path: .unknown, forceStandard: false).receivesAudio)
+    }
+}
+
+extension MediaPolicyTests {
+    @Test func onlyAutomaticPhysicalCaptureConstrainsLargeScreens() {
+        var preferences = SessionPreferences()
+        func profile(_ width: UInt32, _ height: UInt32) -> AppleMediaBandwidthProfile {
+            let plan = MediaPolicy.plan(preferences, route: .lan, path: .unknown, forceStandard: false)
+            let requested: AppleMediaBandwidthProfile = plan.bandwidth == .full ? .full : .constrained
+            return requested.limited(to: plan.fullBandwidthPixelLimit, width: width, height: height)
+        }
+        #expect(profile(5120, 2880) == .full)
+        preferences.displaySizingMode = .physical
+        #expect(profile(3840, 2160) == .full)
+        #expect(profile(5120, 2880) == .constrained)
+        #expect(profile(2880, 5120) == .constrained)
+        #expect(profile(0, 0) == .full)
+        preferences.bandwidthPreference = .full
+        #expect(profile(5120, 2880) == .full)
+        preferences.bandwidthPreference = .constrained
+        #expect(profile(1920, 1080) == .constrained)
     }
 }

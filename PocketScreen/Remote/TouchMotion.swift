@@ -74,7 +74,11 @@ struct TouchMotion {
         defer { previous = points }
         switch intent {
         case .single:
-            guard distance(first, origin[0]) >= Self.tapSlop else { return [] }
+            let travel = distance(first, origin[0])
+            // A deliberate fine adjustment can be smaller than tap slop.
+            // Keep the original threshold for taps, double drags and scrolling.
+            let fineMove = mode == .trackpad && !quickDrag && time - began >= 0.08 && travel >= 1
+            guard travel >= Self.tapSlop || fineMove else { return [] }
             if quickDrag {
                 intent = .drag
                 return [.dragBegan(origin[0]), .pointer(first, timestamp: time, dragging: true)]
@@ -192,20 +196,30 @@ struct TrackpadMotion {
         speed = nil
     }
 
-    mutating func displacement(to point: CGPoint, at time: TimeInterval) -> CGPoint {
+    /// Return framebuffer pixels. At low speed one point can still address
+    /// a single pixel on a fitted 5K desktop. At speed use visible distance,
+    /// including the actual zoom, so crossing a display takes one gesture.
+    mutating func displacement(to point: CGPoint, at time: TimeInterval, scale: CGFloat = 1) -> CGPoint {
         guard let sample else {
             begin(at: point, time: time)
             return .zero
         }
-        guard time > sample.time else { return .zero }
+        guard time > sample.time, scale.isFinite, scale > 0 else { return .zero }
         let delta = subtract(point, sample.point)
         let dt = max(0.001, time - sample.time)
         let instantaneous = hypot(delta.x, delta.y) / dt
         let old = speed ?? instantaneous
-        let filtered = old + (instantaneous - old) * (1 - exp(-dt / 0.028))
+        let response = instantaneous < old ? 0.012 : 0.025
+        let filtered = old + (instantaneous - old) * (1 - exp(-dt / response))
         speed = filtered
         self.sample = (point, time)
-        let gain = 0.64 + 1.76 * (1 - exp(-pow(filtered / 660, 1.6)))
+        func blend(_ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
+            let u = min(1, max(0, (filtered - lower) / (upper - lower)))
+            return u * u * (3 - 2 * u)
+        }
+        let fine = min(1, 0.9 / scale)
+        let cruise = 1.15 / scale
+        let gain = fine + (cruise - fine) * blend(45, 440) + (1.25 / scale) * blend(440, 1150)
         return CGPoint(x: delta.x * gain, y: delta.y * gain)
     }
 }
@@ -284,5 +298,37 @@ struct ScrollMotion {
         if isCoasting { events.append(Event(delta: .zero, phase: .none, momentum: .ended)) }
         self = Self()
         return events
+    }
+}
+
+/// A 1100 rectangle has no request ID. Filter echoes of recently sent wire
+/// pixels and only accept an unfamiliar location once local motion settles.
+struct CursorPrediction {
+    private static let quietInterval = 0.100
+    private var lastLocal = -TimeInterval.infinity
+    private var sent: [(pixel: CGPoint, time: TimeInterval)] = []
+    private var pending: CGPoint?
+
+    var awaitingCorrection: Bool { pending != nil }
+
+    mutating func moved(at time: TimeInterval) {
+        lastLocal = time
+        pending = nil
+    }
+
+    mutating func sent(_ point: CGPoint, at time: TimeInterval) {
+        moved(at: time)
+        if sent.count >= 48 { sent.removeFirst(16) }
+        sent.append((CGPoint(x: floor(point.x), y: floor(point.y)), time))
+    }
+
+    mutating func receive(_ point: CGPoint, at time: TimeInterval) {
+        pending = sent.contains { time - $0.time < 0.35 && $0.pixel == point } ? nil : point
+    }
+
+    mutating func takeCorrection(at time: TimeInterval) -> CGPoint? {
+        guard time - lastLocal >= Self.quietInterval else { return nil }
+        defer { pending = nil }
+        return pending
     }
 }

@@ -34,6 +34,8 @@ public struct FramebufferRenderBatchResult: @unchecked Sendable {
     public let resizedHeight: UInt16?
     /// Non-nil only when this update carried a Cursor pseudo-encoding rect.
     public let cursorUpdate: RemoteCursorUpdate?
+    /// Apple encoding 1100 carries absolute framebuffer coordinates, independently of shape.
+    public let cursorPosition: CGPoint?
     public let issues: [String]
     /// Tight pixel rectangles modified in the framebuffer by this batch.
     public let dirtyRects: [CGRect]
@@ -43,6 +45,7 @@ public struct FramebufferRenderBatchResult: @unchecked Sendable {
         resizedWidth: UInt16?,
         resizedHeight: UInt16?,
         cursorUpdate: RemoteCursorUpdate?,
+        cursorPosition: CGPoint? = nil,
         issues: [String],
         dirtyRects: [CGRect] = []
     ) {
@@ -50,6 +53,7 @@ public struct FramebufferRenderBatchResult: @unchecked Sendable {
         self.resizedWidth = resizedWidth
         self.resizedHeight = resizedHeight
         self.cursorUpdate = cursorUpdate
+        self.cursorPosition = cursorPosition
         self.issues = issues
         self.dirtyRects = dirtyRects
     }
@@ -150,6 +154,7 @@ public final class FramebufferRenderer: @unchecked Sendable {
         var resizedWidth: UInt16?
         var resizedHeight: UInt16?
         var cursorUpdate: RemoteCursorUpdate?
+        var cursorPosition: CGPoint?
         var issues: [String] = []
         var dirtyRegion = FramebufferDirtyRegion()
 
@@ -203,8 +208,11 @@ public final class FramebufferRenderer: @unchecked Sendable {
                  .mediaStreamOffer, .mediaStreamAnswer:
                 break
 
+            case .unknown(1100):
+                cursorPosition = CGPoint(x: Int(rect.x), y: Int(rect.y))
+
             case .unknown(let value)
-                where value == 1100 || value == 1101
+                where value == 1101
                     || value == 1105 || value == 1107
                     || value == 1109 || value == 1110:
                 // Capability/control rectangles are consumed by
@@ -241,6 +249,7 @@ public final class FramebufferRenderer: @unchecked Sendable {
             resizedWidth: resizedWidth,
             resizedHeight: resizedHeight,
             cursorUpdate: cursorUpdate,
+            cursorPosition: cursorPosition,
             issues: issues,
             dirtyRects: dirtyRects)
     }

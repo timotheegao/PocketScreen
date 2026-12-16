@@ -46,6 +46,7 @@ struct RemoteDesktopScreen: View {
     @State private var keyboard: RemoteKeyboard
     @State private var keyboardVisible = false
     @State private var controlsVisible = true
+    @State private var toolbarWidth: CGFloat = 390
     @State private var windowControlInsets = EdgeInsets()
     @State private var unlockVisible = false
     @State private var showDiagnostics = false
@@ -135,7 +136,7 @@ struct RemoteDesktopScreen: View {
                                    dismiss: { dismissedEpisode = client.lockSignal.episode; cancelFill() })
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     } else if isSwitching && scenePhase == .active {
-                        ProgressView(reconnectingTitle)
+                        Label(reconnectingTitle, systemImage: "arrow.triangle.2.circlepath")
                             .accessibilityIdentifier("remote.reconnecting")
                             .font(.footnote)
                             .padding(.horizontal, 14)
@@ -206,6 +207,7 @@ struct RemoteDesktopScreen: View {
             client.setPageAttached(true)
             client.setCanvasActive(scenePhase == .active)
             run?.setScene(scenePhase)
+            run?.sessionDidChange()
             attachClipboardKeyboard()
             refreshPasswordAvailability()
             refreshInput()
@@ -319,7 +321,7 @@ struct RemoteDesktopScreen: View {
     }
 
     private var showsConnectionIssue: Bool {
-        guard run?.phase != .dialing else { return false }
+        if let run, run.phase != .disconnected && run.phase != .awaitingCredential { return false }
         switch client.state {
         case .failed, .disconnected: return true
         default: return false
@@ -330,13 +332,14 @@ struct RemoteDesktopScreen: View {
         if run?.phase == .dialing { return true }
         switch client.state {
         case .connecting, .reconnecting: return true
+        case .connected: return !client.isInputReady && client.presentation.path != nil
         default: return false
         }
     }
 
     private var reconnectingTitle: String {
-        if case .reconnecting(toStandard: true) = client.state {
-            return String(localized: "Switching to Standard Quality")
+        if client.presentation.path != nil && run?.phase != .dialing {
+            return String(localized: "Optimizing Display…")
         }
         return String(localized: "Reconnecting")
     }
@@ -347,8 +350,28 @@ struct RemoteDesktopScreen: View {
     }
 
     private var header: some View {
-        let narrowWindow = horizontalSizeClass == .compact && windowControlInsets.leading + windowControlInsets.trailing > 0
-        return HStack(spacing: narrowWindow ? 3 : 5) {
+        let available = toolbarWidth - windowControlInsets.leading - windowControlInsets.trailing
+        let compact = available < 380
+        return Group {
+            if available < 316 {
+                ScrollView(.horizontal) { toolbar(compact: true) }.scrollIndicators(.hidden)
+            } else {
+                toolbar(compact: compact)
+            }
+        }
+        .padding(.horizontal, compact ? 4 : 10)
+        .padding(.vertical, horizontalSizeClass == .regular ? 2 : 4)
+        .padding(windowControlInsets)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+        .background {
+            if #available(iOS 26, *), UIDevice.current.userInterfaceIdiom == .pad {
+                WindowControlMargins(insets: $windowControlInsets)
+            }
+        }
+    }
+
+    private func toolbar(compact: Bool) -> some View {
+        HStack(spacing: compact ? 0 : 5) {
             Button {
                 beginModal()
                 showDiagnostics = true
@@ -363,7 +386,7 @@ struct RemoteDesktopScreen: View {
                         .foregroundStyle(statusColor)
                 }
                     .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, narrowWindow ? 7 : 11)
+                    .padding(.horizontal, compact ? 6 : 11)
                     .frame(minWidth: 44, minHeight: 31)
                     .background(.white.opacity(0.13), in: Capsule())
                     .frame(minHeight: 44)
@@ -373,16 +396,18 @@ struct RemoteDesktopScreen: View {
             .accessibilityLabel(modeTitle)
             .accessibilityHint(String(localized: "Opens Display & Connection"))
             .accessibilityIdentifier("remote.status")
-            if horizontalSizeClass == .regular {
-                Text(profile.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    Text(profile.name).font(.subheadline.weight(.medium)).fixedSize()
-                    Color.clear.frame(width: 0, height: 0)
+            if !compact {
+                if horizontalSizeClass == .regular {
+                    Text(profile.name)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text(profile.name).font(.subheadline.weight(.medium)).fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                    .layoutPriority(-1)
                 }
-                .layoutPriority(-1)
             }
             Spacer(minLength: 0)
             if controlsVisible {
@@ -414,29 +439,21 @@ struct RemoteDesktopScreen: View {
                     beginModal()
                     showMore = true
                 } label: {
-                    Image(systemName: "ellipsis").frame(width: 34, height: 44).contentShape(Rectangle())
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel(String(localized: "More Actions"))
             }
             Button {
-                controlsVisible.toggle()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { controlsVisible.toggle() }
                 if !controlsVisible { unlockVisible = false; cancelFill() }
             } label: {
                 Image(systemName: controlsVisible ? "chevron.left.2" : "chevron.right.2")
-                    .font(.system(size: 13, weight: .semibold)).frame(width: 32, height: 44).contentShape(Rectangle())
+                    .font(.system(size: 13, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel(controlsVisible ? String(localized: "Hide Controls") : String(localized: "Show Controls"))
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
-        .padding(.horizontal, narrowWindow ? 6 : 10)
-        .padding(.vertical, horizontalSizeClass == .regular ? 2 : 4)
-        .padding(windowControlInsets)
-        .background {
-            if #available(iOS 26, *), UIDevice.current.userInterfaceIdiom == .pad {
-                WindowControlMargins(insets: $windowControlInsets)
-            }
-        }
     }
 
     private func tool(_ label: String, icon: String, id: String, selected: Bool = false, hint: String = "",
@@ -448,7 +465,7 @@ struct RemoteDesktopScreen: View {
                     Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .frame(minWidth: 43, minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
             .background(selected ? Color.blue.opacity(0.48) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
         }

@@ -735,6 +735,7 @@ public final class VNCSession {
     /// earlier connection must not satisfy a replacement transport's readiness.
     public enum PicturePath: Equatable, Sendable { case standard, video }
     public private(set) var transportPicture: PicturePath?
+    public private(set) var activeVideoBandwidth: AppleMediaBandwidthProfile?
     public private(set) var reportsLoginWindow: Bool?
     public private(set) var supportsExtendedDesktopSize = false
 
@@ -890,6 +891,7 @@ public final class VNCSession {
     /// the local system pointer. Nil when the server has not sent a shape
     /// (or sent an explicit empty one) — callers fall back to the default.
     public private(set) var remoteCursor: RemoteCursor?
+    public private(set) var remoteCursorPosition: CGPoint?
     /// Distinguishes a pointer the server has not described yet from one
     /// it deliberately hid; `remoteCursor` is nil in both cases.
     public private(set) var remoteCursorPresence: RemoteCursorPresence = .undescribed
@@ -1492,6 +1494,7 @@ public final class VNCSession {
         lastError = nil
         clearStandardPresentedPicture()
         remoteCursor = nil
+        remoteCursorPosition = nil
         remoteCursorPresence = .undescribed
         negotiatedCursorRendering = nil
         isHighPerformanceMode = false
@@ -1618,6 +1621,7 @@ public final class VNCSession {
         renderer = nil
         clearStandardPresentedPicture()
         remoteCursor = nil
+        remoteCursorPosition = nil
         remoteCursorPresence = .undescribed
         negotiatedCursorRendering = nil
         isHighPerformanceMode = false
@@ -1707,7 +1711,9 @@ public final class VNCSession {
         return true
     }
 
-    private func drainRetiringInput() async {
+    /// Wait for pending releases only while a write is in flight. Host
+    /// shutdown and controlled reconnect share the same bounded deadline.
+    public func drainRetiringInput() async {
         let deadline = ContinuousClock.now + .milliseconds(200)
         while inputTask != nil, !Task.isCancelled, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(5))
@@ -2785,6 +2791,7 @@ public final class VNCSession {
         } else if outcome.shouldScheduleTrailing, !presentationBlocked {
             scheduleTrailingSnapshot(interval: outcome.trailingDelayNanoseconds)
         }
+        if let position = outcome.cursorPosition { remoteCursorPosition = position }
         applyCursorUpdate(outcome.cursorUpdate)
         return true
     }
@@ -3057,7 +3064,7 @@ public final class VNCSession {
     /// 16-point multiple. Layout, input bounds, and committed frames take the
     /// real size: the one requested for Match Client, or the reported display.
     private func unpaddedMediaGeometry(_ geometry: VideoFrameGeometry) -> VideoFrameGeometry {
-        guard configuration.highPerformanceBandwidth == .constrained else { return geometry }
+        guard (activeVideoBandwidth ?? configuration.highPerformanceBandwidth) == .constrained else { return geometry }
         var candidates: [(width: Int, height: Int)] = []
         if let requested = lastRequestedClientDisplaySize ?? preparedClientDisplaySize {
             candidates.append((Int(requested.pixelWidth), Int(requested.pixelHeight)))
@@ -3167,6 +3174,7 @@ public final class VNCSession {
         remoteDisplayRegionByID = [:]
         remoteDisplayRegionOrder = []
         remoteCursor = nil
+        remoteCursorPosition = nil
         remoteCursorPresence = .undescribed
         negotiatedCursorRendering = nil
         diagnostics.isHighPerformanceMode = false
@@ -3236,6 +3244,7 @@ public final class VNCSession {
         preserveDeliveryDebounce: Bool = false
     ) {
         transportPicture = nil
+        activeVideoBandwidth = nil
         reportsLoginWindow = nil
         supportsExtendedDesktopSize = false
         appleLoginPromptTracker.reset()
@@ -3785,7 +3794,7 @@ public final class VNCSession {
     @discardableResult
     private func stepDownHighPerformance(reason: String) -> Bool {
         guard configuration.videoQualityMode == .adaptive else { return false }
-        guard configuration.highPerformanceBandwidth == .constrained else {
+        guard (activeVideoBandwidth ?? configuration.highPerformanceBandwidth) == .constrained else {
             var constrained = configuration
             constrained.highPerformanceBandwidth = .constrained
             guard reconnect(with: constrained) else { return false }
@@ -3863,6 +3872,7 @@ public final class VNCSession {
             appleMediaTilesPerFrameOverride:
                 appleMediaTilesPerFrameOverride,
             appleMediaBandwidthProfile: configuration.highPerformanceBandwidth,
+            fullBandwidthPixelLimit: configuration.fullBandwidthPixelLimit,
             serverRendersCursor: cursorRendering == .server,
             connection: customConnection,
             datagramProvider: configuration.datagramProvider,
@@ -4188,6 +4198,7 @@ public final class VNCSession {
                 height: height,
                 resizeExistingRenderer: false)
         }
+        if let position = effects.cursorPosition { remoteCursorPosition = position }
         applyCursorUpdate(effects.cursorUpdate)
     }
 
@@ -4659,6 +4670,7 @@ public final class VNCSession {
         let primarySize = displaySize(at: 0)
         let width = primarySize.width
         let height = primarySize.height
+        let bandwidth = await originatingTransport?.effectiveAppleMediaBandwidthProfile
         let initialTileCount = await originatingTransport?.currentAppleMediaTilesPerFrame
             ?? Int(AppleMediaVideoMode.negotiatedTilesPerFrame)
         guard transportSession === originatingTransport,
@@ -4666,6 +4678,9 @@ public final class VNCSession {
             return
         }
         videoBandRenderer.setScreenSize(width: width, height: height)
+        activeVideoBandwidth = bandwidth
+        videoBandRenderer.setCentersPaddedPicture(bandwidth == .constrained)
+        secondaryVideoBandRenderer.setCentersPaddedPicture(bandwidth == .constrained)
         videoBandRenderer.configureExpectedBandCount(initialTileCount)
 
         let renderer = videoBandRenderer
@@ -5686,6 +5701,12 @@ struct AtomicBandFrameAccumulator<Value> {
     }
 
     mutating func submit(source: UInt32, value: Value) {
+        if expectedSourceCount == 1 {
+            // No sibling tiles or fallback timer for a complete picture.
+            // Replace an unconsumed frame before paying to composite it.
+            synchronizedFrame = [source: value]
+            return
+        }
         sources.insert(source)
         latest[source] = value
         pendingSources.insert(source)

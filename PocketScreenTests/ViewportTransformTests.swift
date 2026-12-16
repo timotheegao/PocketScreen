@@ -212,3 +212,43 @@ struct ViewportTransformTests {
         #expect(transform.pan == .zero)
     }
 }
+
+extension ViewportTransformTests {
+    @MainActor @Test func localCursorOutrunsServerEchoAndCancelsMotionOnGenerationChange() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        canvas.frame.size = client.framebufferSize
+        window.addSubview(canvas)
+        defer { canvas.detach(); canvas.removeFromSuperview() }
+        func configure() {
+            canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0, allowsInput: true,
+                             generation: client.attemptGeneration, onInteraction: {})
+        }
+        configure()
+        canvas.layoutIfNeeded()
+        let cursor = try #require(canvas.layer.sublayers?.dropFirst().first)
+        let old = CGPoint(x: 520, y: 350), latest = CGPoint(x: 600, y: 350)
+        canvas.updateHover(at: old, active: true)
+        canvas.flushMotion()
+        canvas.updateHover(at: latest, active: true)
+        #expect(cursor.position == latest)
+        client.remotePointer = old
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(cursor.position == latest)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(cursor.position == latest)
+        let warp = CGPoint(x: 130, y: 440)
+        client.remotePointer = warp
+        for _ in 0..<25 where cursor.position != warp { await Task.yield() }
+        #expect(cursor.position == warp)
+        let count = client.events.count
+        canvas.updateHover(at: .zero, active: true)
+        client.attemptGeneration += 1
+        configure()
+        canvas.flushMotion()
+        #expect(client.events.count == count)
+        #expect(cursor.animation(forKey: "correction") == nil)
+    }
+}

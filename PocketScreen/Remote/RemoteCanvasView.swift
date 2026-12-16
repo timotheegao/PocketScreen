@@ -38,8 +38,14 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     private var cursorObservationID = UUID()
     private var attached = false
     private weak var frameLayer: CALayer?
+    private weak var fadingLayer: CALayer?
     private var viewportTransform = ViewportTransform(viewport: .zero, framebuffer: .zero)
     private var pointer = CGPoint.zero
+    private var prediction = CursorPrediction()
+    private var pendingPointer: (point: CGPoint, mask: UInt8)?
+    private var pendingScroll: CGPoint?
+    private var inputLink: UIUpdateLink?
+    private var lastTick: CFTimeInterval?
     private var scrollTarget = CGPoint.zero
     private var mode = InputMode.trackpad
     private var resetCounter = 0
@@ -125,7 +131,15 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                    onInteraction: @escaping () -> Void) {
         if !attached {
             attached = true
+            // Flush once at the end of this UIKit update, without waiting for
+            // the next display tick. Button and phase changes are barriers.
+            let link = UIUpdateLink(view: self)
+            link.addAction(to: .beforeCATransactionCommit) { [weak self] _, _ in self?.flushMotion() }
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.isEnabled = true
+            inputLink = link
             observeCursor()
+            observeRemotePointer()
         }
         if self.coveredBelow != coveredBelow { setNeedsLayout() }
         self.coveredBelow = coveredBelow
@@ -142,14 +156,48 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         self.allowsInput = allowsInput
         var geometryChanged = false
         if frameLayer !== client.framebufferLayer {
-            detachFramebuffer()
+            // A replacement layer is exposed only after its first real frame.
+            // Keep the old picture underneath while the new surface fades in.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            finishHandoff()
+            let previous = frameLayer
             frameLayer = client.framebufferLayer
             if let frameLayer { surface.addSublayer(frameLayer) }
+            if let previous, previous.superlayer === surface {
+                if let frameLayer, !UIAccessibility.isReduceMotionEnabled {
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 0
+                    fade.toValue = 1
+                    fade.duration = 0.10
+                    fadingLayer = previous
+                    let retiring = ObjectIdentifier(previous)
+                    CATransaction.setCompletionBlock { [weak self] in
+                        Task { @MainActor in
+                            guard let self, let fadingLayer = self.fadingLayer,
+                                  ObjectIdentifier(fadingLayer) == retiring else { return }
+                            self.finishHandoff()
+                        }
+                    }
+                    frameLayer.add(fade, forKey: "handoff")
+                } else {
+                    previous.removeFromSuperlayer()
+                }
+            }
+            CATransaction.commit()
             geometryChanged = true
         }
         if viewportTransform.framebuffer != size {
-            if viewportTransform.framebuffer == .zero { pointer = CGPoint(x: size.width / 2, y: size.height / 2) }
+            let old = viewportTransform.framebuffer
+            if old.width > 0, old.height > 0 {
+                pointer = CGPoint(x: pointer.x * size.width / old.width, y: pointer.y * size.height / old.height)
+            } else {
+                pointer = CGPoint(x: size.width / 2, y: size.height / 2)
+            }
+            pendingPointer = nil
+            if pendingScroll == nil { inputLink?.requiresContinuousUpdates = false }
             accessibilityValue = size == .zero ? nil : "\(Int(size.width)) × \(Int(size.height))"
+            prediction = CursorPrediction()
             viewportTransform.framebuffer = size
             pointer = viewportTransform.clampedPixel(pointer)
             geometryChanged = true
@@ -230,6 +278,35 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         updateCursorPosition()
     }
 
+    private func observeRemotePointer() {
+        let id = cursorObservationID
+        let point = withObservationTracking { client.remotePointer } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.attached, self.cursorObservationID == id else { return }
+                self.observeRemotePointer()
+            }
+        }
+        guard let point, ready, heldMask == 0, !mouseScrolling, !scroll.isCoasting else { return }
+        prediction.receive(point, at: CACurrentMediaTime())
+        reconcilePointer()
+        reconcileDisplayLink()
+    }
+
+    private func reconcilePointer() {
+        guard let point = prediction.takeCorrection(at: CACurrentMediaTime()), pointer != point else { return }
+        let start = cursorLayer.presentation()?.position ?? cursorLayer.position
+        pointer = viewportTransform.clampedPixel(point)
+        updateCursorPosition()
+        if !UIAccessibility.isReduceMotionEnabled {
+            let correction = CABasicAnimation(keyPath: "position")
+            correction.fromValue = start
+            correction.toValue = cursorLayer.position
+            correction.duration = 0.055
+            correction.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            cursorLayer.add(correction, forKey: "correction")
+        }
+    }
+
     private func applyCursorScale() {
         let scale = viewportTransform.scale
         if let image = cursor.image {
@@ -250,7 +327,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         cursorLayer.position = viewportTransform.screenPoint(pointer)
-        cursorLayer.isHidden = frameLayer == nil || viewportTransform.scale <= 0 || cursor.hidden
+        cursorLayer.isHidden = frameLayer == nil || viewportTransform.scale <= 0 || cursor.hidden || !client.isInputReady
             || (mode == .directTouch && !hovering && cursor.image == nil && cursor.shape == nil)
         CATransaction.commit()
     }
@@ -272,13 +349,21 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         attached = false
         fillingPassword = false
         cursorObservationID = UUID()
+        inputLink?.isEnabled = false
+        inputLink = nil
         suspendInput()
         touchesInOrder.removeAll()
         ignoresCurrentContacts = false
         detachFramebuffer()
     }
 
+    private func finishHandoff() {
+        if fadingLayer?.superlayer === surface { fadingLayer?.removeFromSuperlayer() }
+        fadingLayer = nil
+    }
+
     private func detachFramebuffer() {
+        finishHandoff()
         if frameLayer?.superlayer === surface { frameLayer?.removeFromSuperlayer() }
         frameLayer = nil
     }
@@ -291,6 +376,11 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     }
 
     private func suspendInput(send: Bool = true) {
+        pendingPointer = nil
+        pendingScroll = nil
+        inputLink?.requiresContinuousUpdates = false
+        prediction = CursorPrediction()
+        cursorLayer.removeAnimation(forKey: "correction")
         holdTask?.cancel()
         holdTask = nil
         _ = motion.cancel()
@@ -369,7 +459,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         if touch.type == .indirectPointer {
             guard heldMask != 0 else { return }
             pointer = viewportTransform.framebufferPoint(touch.location(in: self))
-            sendPointer(mask: heldMask)
+            sendPointer(mask: heldMask, motion: true)
             return
         }
         if mode == .trackpad, touchesInOrder.count == 1, let samples = event?.coalescedTouches(for: touch) {
@@ -443,9 +533,8 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 if mode == .directTouch {
                     pointer = viewportTransform.framebufferPoint(point)
                 } else {
-                    let delta = trackpad.displacement(to: point, at: timestamp)
-                    let scale = viewportTransform.scale
-                    let destination = CGPoint(x: pointer.x + delta.x / scale, y: pointer.y + delta.y / scale)
+                    let delta = trackpad.displacement(to: point, at: timestamp, scale: viewportTransform.scale)
+                    let destination = CGPoint(x: pointer.x + delta.x, y: pointer.y + delta.y)
                     if viewportTransform.zoom > 1 {
                         let screen = viewportTransform.screenPoint(destination)
                         let visible = CGPoint(x: min(max(0, screen.x), max(0, bounds.width - 1)),
@@ -456,7 +545,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                     }
                     updateEdgeVelocity()
                 }
-                sendPointer(mask: heldMask)
+                sendPointer(mask: heldMask, motion: true)
             case .scrollBegan(let at, let delta, let time):
                 let target = mode == .directTouch ? viewportTransform.framebufferPoint(at) : pointer
                 beginScroll(at: target, delta: delta, time: time)
@@ -475,9 +564,35 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         }
     }
 
-    private func sendPointer(mask: UInt8) {
-        client.pointer(pointer, mask: mask)
+    private func sendPointer(mask: UInt8, motion: Bool = false) {
+        cursorLayer.removeAnimation(forKey: "correction")
+        prediction.moved(at: CACurrentMediaTime())
         updateCursorPosition()
+        if motion {
+            pendingPointer = (pointer, mask)
+            inputLink?.requiresContinuousUpdates = true
+        } else {
+            flushMotion()
+            prediction.sent(pointer, at: CACurrentMediaTime())
+            client.pointer(pointer, mask: mask)
+        }
+    }
+
+    func flushMotion() {
+        guard pendingPointer != nil || pendingScroll != nil else { return }
+        defer {
+            pendingPointer = nil
+            pendingScroll = nil
+            inputLink?.requiresContinuousUpdates = false
+        }
+        guard ready else { return }
+        if let pendingPointer {
+            prediction.sent(pendingPointer.point, at: CACurrentMediaTime())
+            client.pointer(pendingPointer.point, mask: pendingPointer.mask)
+        }
+        if let pendingScroll {
+            client.scroll(at: scrollTarget, delta: pendingScroll, phase: .changed, momentum: .none, movePointer: false)
+        }
     }
 
     private func releaseDrag() {
@@ -487,6 +602,8 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     }
 
     private func beginScroll(at target: CGPoint, delta: CGPoint, time: TimeInterval) {
+        flushMotion()
+        prediction.sent(target, at: CACurrentMediaTime())
         pointer = target
         scrollTarget = target
         let sample = scroll.begin(delta, at: time)
@@ -496,6 +613,13 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     private func emit(_ events: [ScrollMotion.Event]) {
         for event in events {
+            if event.phase == .changed {
+                let old = pendingScroll ?? .zero
+                pendingScroll = CGPoint(x: old.x + event.delta.x, y: old.y + event.delta.y)
+                inputLink?.requiresContinuousUpdates = true
+                continue
+            }
+            flushMotion()
             client.scroll(at: scrollTarget, delta: event.delta, phase: event.phase,
                           momentum: event.momentum, movePointer: event.movePointer)
         }
@@ -540,7 +664,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             contactObserver.view?.removeGestureRecognizer(contactObserver)
             self.contactObserver = nil
         }
-        if window != nil && (scroll.isCoasting || edgeVelocity != .zero) {
+        if window != nil && (scroll.isCoasting || edgeVelocity != .zero || prediction.awaitingCorrection) {
             guard displayLink == nil else { return }
             let driver = DisplayLinkDriver(canvas: self)
             let link = CADisplayLink(target: driver, selector: #selector(DisplayLinkDriver.tick(_:)))
@@ -550,6 +674,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         } else {
             displayLink?.invalidate()
             displayLink = nil
+            lastTick = nil
         }
     }
 
@@ -558,7 +683,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             suspendInput()
             return
         }
-        let interval = link.targetTimestamp - link.timestamp
+        let interval = min(0.05, max(0, link.targetTimestamp - (lastTick ?? link.timestamp)))
+        lastTick = link.targetTimestamp
+        reconcilePointer()
         let events = scroll.step(interval)
         emit(events)
         if edgeVelocity != .zero {
@@ -566,7 +693,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             viewportTransform.translate(by: CGPoint(x: edgeVelocity.x * interval, y: edgeVelocity.y * interval))
             pointer = viewportTransform.framebufferPoint(location)
             layoutSurface()
-            client.pointer(pointer, mask: heldMask)
+            sendPointer(mask: heldMask, motion: true)
             updateEdgeVelocity()
         }
         reconcileDisplayLink()
@@ -592,7 +719,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         updateHover(at: .zero, active: false)
     }
 
-    private func updateHover(at point: CGPoint, active: Bool) {
+    func updateHover(at point: CGPoint, active: Bool) {
         guard ready, touchesInOrder.isEmpty, !mouseScrolling else { return }
         if fillingPassword { onInteraction(); return }
         let wasHovering = hovering
@@ -605,7 +732,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         guard !wasHovering || pointer != next else { return }
         interruptCoast()
         pointer = next
-        sendPointer(mask: 0)
+        sendPointer(mask: 0, motion: true)
     }
 
     @objc private func mouseWheel(_ recognizer: UIPanGestureRecognizer) {

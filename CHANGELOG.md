@@ -2,6 +2,14 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 10
+
+- Make fine trackpad movements more precise on large desktops. Move the local pointer immediately and filter late position echoes from the Mac.
+- Use Data Saver automatically on physical displays above the 4K pixel budget. Display & Connection explains how to request up to 60 fps with Match Window.
+- Deliver incoming UDP bursts in smaller batches and prioritize the latest complete single-source video frame.
+- Keep the desktop visible while changing display settings or upgrading after unlock. Retry an eligible background disconnect once on return.
+- Enlarge the toolbar touch targets and simplify keyboard dismissal in the Mac editor.
+
 ## 1.3 · Build 9
 
 - Play or mute Mac system audio in High Performance with either Match Window or Use Mac Display Size. Volume follows the device output and playback pauses if a headset disconnects.

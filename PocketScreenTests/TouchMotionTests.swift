@@ -169,3 +169,51 @@ struct TouchMotionTests {
         #expect(motion.end(.zero, at: 0.14).map(\.momentum) == [.none])
     }
 }
+
+extension TouchMotionTests {
+    @Test func microAdjustmentsAndFastSwipesScaleAcrossDesktops() {
+        for desktop in [CGSize(width: 1024, height: 600), CGSize(width: 5120, height: 2880)] {
+            var motion = TouchMotion()
+            _ = motion.touchDown([.zero], at: 0)
+            let tiny = CGPoint(x: 1, y: 0)
+            #expect(motion.move([tiny], at: 0.1, mode: .trackpad) == [.pointer(tiny, timestamp: 0.1, dragging: false)])
+            #expect(motion.touchUp([tiny], remaining: [], at: 0.11, mode: .trackpad).isEmpty)
+            for viewport in [CGSize(width: 390, height: 720), CGSize(width: 1194, height: 760)] {
+                let transform = ViewportTransform(viewport: viewport, framebuffer: desktop)
+                var trackpad = TrackpadMotion()
+                trackpad.begin(at: .zero, time: 0)
+                let fine = trackpad.displacement(to: tiny, at: 0.1, scale: transform.scale)
+                #expect((0.7...1).contains(fine.x) && fine.y == 0)
+                let length = transform.frame.width * 0.36
+                trackpad.begin(at: .zero, time: 1)
+                let samples = Int(ceil(length / 10))
+                var travel: CGFloat = 0
+                for step in 1...samples {
+                    let x = length * CGFloat(step) / CGFloat(samples)
+                    travel += trackpad.displacement(to: CGPoint(x: x, y: 0), at: 1 + Double(step) / 120,
+                                                     scale: transform.scale).x
+                }
+                print("Trackpad desktop=\(Int(desktop.width)) viewport=\(Int(viewport.width)) fine=\(fine.x) swipe_pt=\(length) pixels=\(travel) ratio=\(travel / desktop.width)")
+                #expect((0.80...0.90).contains(travel / desktop.width))
+            }
+        }
+    }
+
+    @Test func ignoresLocalEchoAndAcceptsOnlyTheLatestQuietWarp() {
+        var cursor = CursorPrediction()
+        let old = CGPoint(x: 520, y: 350), current = CGPoint(x: 600, y: 350), warp = CGPoint(x: 1200, y: 700)
+        cursor.sent(old, at: 0)
+        cursor.sent(current, at: 0.03)
+        cursor.receive(old, at: 0.04)
+        #expect(!cursor.awaitingCorrection)
+        cursor.receive(warp, at: 0.05)
+        let early = cursor.takeCorrection(at: 0.120)
+        #expect(early == nil)
+        cursor.moved(at: 0.125)
+        #expect(!cursor.awaitingCorrection)
+        cursor.receive(warp, at: 0.13)
+        let quiet = cursor.takeCorrection(at: 0.226)
+        #expect(quiet == warp)
+        #expect(!cursor.awaitingCorrection)
+    }
+}

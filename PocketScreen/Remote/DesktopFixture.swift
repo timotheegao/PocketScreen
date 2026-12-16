@@ -49,6 +49,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         if let lock = fixtureArgument("-lock-fixture"), lock != "none" {
             lockSignal = .init(episode: 1, reported: lock == "reported", visualPrompt: lock != "reported", state: .locked)
         }
+        if fixtureArgument("-display-fixture") == "5k" { framebufferSize = CGSize(width: 5120, height: 2880) }
         if drawDesktop { display.contents = Self.desktopImage(workspace: framebufferSize) }
         display.contentsGravity = .resize
         feedback.path = UIBezierPath(ovalIn: CGRect(x: -9, y: -9, width: 18, height: 18)).cgPath
@@ -61,12 +62,18 @@ final class RecordingMockSessionClient: RemoteSessionClient {
 
     var presentation: CanvasPresentation { .init(path: path, region: CGRect(origin: .zero, size: framebufferSize)) }
     var cursor = CanvasCursor()
+    var remotePointer: CGPoint?
     var preferences = SessionPreferences()
     var mediaStatus: MediaStatus {
         .init(requested: preferences.bandwidthPreference, resolved: resolved, active: path == .video ? resolved : nil)
     }
     private var resolved: ResolvedBandwidth {
-        MediaPolicy.resolve(preferences.bandwidthPreference, route: diagnostics?.endpoint.kind ?? .lan, path: .unknown)
+        let plan = MediaPolicy.plan(preferences, route: diagnostics?.endpoint.kind ?? .lan, path: .unknown,
+                                    forceStandard: false)
+        if let limit = plan.fullBandwidthPixelLimit, framebufferSize.width * framebufferSize.height > CGFloat(limit) {
+            return .constrained
+        }
+        return plan.bandwidth
     }
     private let audio = RemoteAudioController()
     var audioState = RemoteAudioState.off
@@ -349,6 +356,7 @@ struct DesktopFixtureView: View {
         var profile = MacProfile(id: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)),
                                  name: String(localized: "Studio Mac"), username: "studio")
         profile.rememberPassword = true
+        if fixtureArgument("-display-fixture") == "5k" { profile.displaySizingMode = .physical }
         profile.playRemoteAudio = ["running", "interrupted", "routeLost", "unavailable"].contains(fixtureArgument("-audio-fixture"))
         return profile
     }

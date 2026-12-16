@@ -9,6 +9,12 @@ public enum AppleMediaBandwidthProfile: String, Sendable, Equatable, CaseIterabl
     /// 333 kbps to 6 Mbps, for cellular, relayed, and other slow paths.
     case constrained
 
+    func limited(to pixelLimit: Int?, width: UInt32, height: UInt32) -> Self {
+        guard let pixelLimit, pixelLimit > 0,
+              UInt64(width) * UInt64(height) > UInt64(pixelLimit) else { return self }
+        return .constrained
+    }
+
     /// Negotiator mode of the screen offer.
     var screenNegotiatorMode: Int {
         switch self {

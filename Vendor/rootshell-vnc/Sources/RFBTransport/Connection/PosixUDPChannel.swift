@@ -244,7 +244,7 @@ public actor PosixUDPChannel {
             guard fd >= 0, !closed else {
                 throw VNCProtocolError.ioError("UDP adopted descriptor for \(adoptedLabel) is closed")
             }
-            setIntOption(SO_RCVBUF, value: 8 * 1024 * 1024)
+            configureReceiveBuffer()
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
             startReadSource()
             log.info("POSIX UDP started on adopted descriptor for \(adoptedLabel)")
@@ -278,7 +278,7 @@ public actor PosixUDPChannel {
         // Apple's HEVC media bursts hard; the default receive buffer holds only
         // tens of milliseconds, so processing bursts drop packets and shred
         // large keyframes. Request a much larger buffer (macOS may cap it).
-        setIntOption(SO_RCVBUF, value: 8 * 1024 * 1024)
+        configureReceiveBuffer()
 
         // bind(wildcard : localPort) in the peer's family
         let bindResult: Int32
@@ -343,11 +343,6 @@ public actor PosixUDPChannel {
         // Non-blocking + dispatch read source.
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
         startReadSource()
-
-        var actualRcvBuf: Int32 = 0
-        var optLen = socklen_t(MemoryLayout<Int32>.size)
-        _ = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actualRcvBuf, &optLen)
-        log.info("POSIX UDP SO_RCVBUF=\(actualRcvBuf)")
 
         log.info("POSIX UDP started local=\(boundPort.map(String.init) ?? "?") "
             + "remote=\(remoteHost ?? "-"):\(remotePort.map(String.init) ?? "-") "
@@ -436,9 +431,14 @@ public actor PosixUDPChannel {
         guard !closed else { return }
         closed = true
         log.info("Closing POSIX UDP channel")
-        readSource?.cancel()
-        readSource = nil
-        closeFD()
+        if let readSource {
+            // The cancel handler owns the fd until any active drain returns.
+            fd = -1
+            readSource.cancel()
+            self.readSource = nil
+        } else {
+            closeFD()
+        }
 
         stateLock.lock()
         lockedClosed = true
@@ -483,15 +483,31 @@ public actor PosixUDPChannel {
         _ = setsockopt(fd, SOL_SOCKET, option, &value, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    private func setIntOption(_ option: Int32, value: Int32) {
-        var v = value
-        _ = setsockopt(fd, SOL_SOCKET, option, &v, socklen_t(MemoryLayout<Int32>.size))
+    /// Darwin can reject an oversized request outright. Keep the largest
+    /// accepted size and never shrink a host-supplied socket's existing buffer.
+    private func configureReceiveBuffer() {
+        func currentSize() -> Int32 {
+            var bytes: Int32 = 0
+            var length = socklen_t(MemoryLayout.size(ofValue: bytes))
+            return getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, &length) == 0 ? bytes : 0
+        }
+        let original = currentSize()
+        var requested: Int32 = 8 * 1024 * 1024
+        while requested > original && requested >= 128 * 1024 {
+            if setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &requested, socklen_t(MemoryLayout<Int32>.size)) == 0 {
+                break
+            }
+            requested /= 2
+        }
+        let actual = currentSize()
+        log.info("POSIX UDP SO_RCVBUF=\(actual) original=\(original)")
     }
 
     private func startReadSource() {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: readQueue)
         let capturedFD = fd
         let scratch = ReadScratchBuffer()
+        source.setCancelHandler { Darwin.close(capturedFD) }
         source.setEventHandler { [weak self] in
             // Drain the socket as fast as possible into a batch (a Task per
             // datagram was slow enough that the kernel buffer overflowed even
@@ -499,10 +515,12 @@ public actor PosixUDPChannel {
             // on this serial read queue — NEVER via a spawned Task, which has
             // no FIFO guarantee and reordered batches under load.
             var batch: [PosixUDPDatagram] = []
-            batch.reserveCapacity(32)
+            batch.reserveCapacity(64)
             var lastArrivalNanos: UInt64 = 0
-            while true {
-                let n = recv(capturedFD, scratch.pointer, scratch.capacity, 0)
+            // Publish while draining a long keyframe, even when the socket
+            // never becomes empty. Return periodically to service cancellation.
+            for _ in 0..<512 {
+                let n = recv(capturedFD, scratch.pointer, scratch.capacity, MSG_DONTWAIT)
                 if n > 0 {
                     // Preserve per-datagram arrival timestamps so probe-train
                     // bandwidth estimation never sees zero elapsed duration.
@@ -511,7 +529,11 @@ public actor PosixUDPChannel {
                     batch.append(PosixUDPDatagram(
                         data: Data(bytes: scratch.pointer, count: n),
                         arrivalNanos: arrivalNanos))
-                } else {
+                    if batch.count == 64 {
+                        self?.publishBatchInOrder(batch, nowNanos: lastArrivalNanos)
+                        batch.removeAll(keepingCapacity: true)
+                    }
+                } else if n < 0 && errno != EINTR {
                     break
                 }
             }
@@ -537,6 +559,7 @@ public actor PosixUDPChannel {
         }
 
         stateLock.lock()
+        guard !lockedClosed else { stateLock.unlock(); return }
         lockedReceivedDatagram = true
 
         // Zero-copy fast path: when no datagrams are queued and the oldest
