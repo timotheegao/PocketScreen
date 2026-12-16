@@ -1,6 +1,8 @@
 .DS_Store
 **/xcuserdata/
 *.xcuserstate
+/AGENTS.local.md
+/CLAUDE.local.md
 /Config/Local.xcconfig
 /.env
 .swiftpm/
