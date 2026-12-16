@@ -111,6 +111,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     isolated deinit {
+        inputLink?.isEnabled = false
         displayLink?.invalidate()
         holdTask?.cancel()
         if let contactObserver { contactObserver.view?.removeGestureRecognizer(contactObserver) }
@@ -528,6 +529,8 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 sendPointer(mask: heldMask)
             case .dragEnded:
                 releaseDrag()
+            case .trackpadBegan(let point, let timestamp):
+                trackpad.begin(at: point, time: timestamp)
             case .pointer(let point, let timestamp, let dragging):
                 if dragging && heldMask == 0 { continue }
                 if mode == .directTouch {

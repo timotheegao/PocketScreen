@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import RFBProtocol
+import RFBRendering
 import RFBTransport
 import Testing
 import UIKit
@@ -135,6 +136,34 @@ struct DualModeTests {
             #expect(MatchClientViewport.size(canvas: clipped, safeWindow: window, coveredBelow: true) == normal.size)
             #expect(MatchClientViewport.size(canvas: clipped, safeWindow: window, coveredBelow: false) == clipped.size)
         }
+    }
+
+    @Test func cursorPositionFollowsResizeOrderWithinABatch() {
+        let buffer = Framebuffer(width: 160, height: 96, pixelFormat: .bgra8888)
+        let renderer = FramebufferRenderer(framebuffer: buffer, pixelFormat: .bgra8888)
+        let position = (FramebufferRect(x: 41, y: 25, width: 0, height: 0, encoding: .unknown(1100)), Data())
+        let resize = (FramebufferRect(x: 0, y: 0, width: 192, height: 96, encoding: .desktopSize), Data())
+        let restore = (FramebufferRect(x: 0, y: 0, width: 160, height: 96, encoding: .desktopSize), Data())
+        #expect(renderer.applyBatch([position, resize], snapshot: false).cursorPosition == nil)
+        #expect(renderer.applyBatch([position, resize], snapshot: false).cursorPosition == CGPoint(x: 41, y: 25))
+        #expect(renderer.applyBatch([restore, position], snapshot: false).cursorPosition == CGPoint(x: 41, y: 25))
+    }
+
+    @MainActor @Test func videoBackdropUsesDisplayLocalPixelsOnAnOffsetMonitor() throws {
+        let session = VNCSession()
+        let renderer = session.videoBandRenderer
+        defer { renderer.reset() }
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]] as CFDictionary
+        let status = CVPixelBufferCreate(nil, 128, 64, kCVPixelFormatType_32BGRA, attributes, &buffer)
+        try #require(status == kCVReturnSuccess)
+        let frame = try #require(buffer)
+        renderer.setScreenSize(width: 128, height: 64)
+        renderer.setBands([1: frame])
+        let region = CGRect(x: 1920, y: 48, width: 128, height: 64)
+        let backdrop = try #require(DisconnectBackdrop(session: session, presentation: .init(path: .video, region: region)))
+        let image = try #require(backdrop.render(software: true))
+        #expect(image.width == 128 && image.height == 64)
     }
 
     @MainActor @Test func taggedVideoSurfaceSurvivesRenegotiationUntilNextPicture() throws {

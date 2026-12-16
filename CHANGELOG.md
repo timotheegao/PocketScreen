@@ -2,6 +2,12 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 11
+
+- Preserve trackpad clicks and long presses during small finger movements. Start pointer travel at the gesture threshold to avoid an initial jump.
+- Recognize Chinese Touch ID hints on the Mac lock screen.
+- Discard stale cursor positions after a resize and keep the correct display in the disconnect preview.
+
 ## 1.3 · Build 10
 
 - Make fine trackpad movements more precise on large desktops. Move the local pointer immediately and filter late position echoes from the Mac.

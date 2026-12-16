@@ -725,6 +725,7 @@ final class PocketScreenUITests: XCTestCase {
         let hint = app.staticTexts["details.largeDisplay"]
         reveal(hint, in: app)
         XCTAssertTrue(hint.label.contains("30 fps") && hint.label.contains("60 fps") && hint.label.contains("2× Retina"))
+        XCTAssertTrue(hint.label.contains(copy("省流稳定", "Data Saver (Constrained)")))
         attachScreenshot("5K Guidance")
     }
 

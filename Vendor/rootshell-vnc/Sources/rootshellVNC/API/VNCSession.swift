@@ -2971,6 +2971,8 @@ public final class VNCSession {
             logger.info(
                 "Applying desktop resize \(framebufferWidth)x\(framebufferHeight) "
                     + "-> \(newWidth)x\(newHeight)")
+            // Apple 1100 positions are absolute pixels in the old framebuffer.
+            remoteCursorPosition = nil
             framebufferWidth = newWidth
             framebufferHeight = newHeight
         }

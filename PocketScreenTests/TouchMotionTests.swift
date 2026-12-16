@@ -1,6 +1,7 @@
 import CoreGraphics
 import RFBProtocol
 import Testing
+import UIKit
 @testable import PocketScreen
 
 struct TouchMotionTests {
@@ -171,13 +172,63 @@ struct TouchMotionTests {
 }
 
 extension TouchMotionTests {
+    @Test func fingerDriftKeepsClicksAndQuickDrag() {
+        for (sample, lift) in [(0.08, 0.10), (0.11, 0.16), (0.18, 0.22)] {
+            for dx: CGFloat in [1, 2.5, 4] {
+                var motion = TouchMotion()
+                let drift = CGPoint(x: dx, y: 0)
+                _ = motion.touchDown([.zero], at: 0)
+                #expect(motion.move([drift], at: sample, mode: .trackpad).isEmpty)
+                #expect(motion.touchUp([drift], remaining: [], at: lift, mode: .trackpad) == [.click(drift, 1)])
+                _ = motion.touchDown([drift], at: lift + 0.05)
+                let drag = CGPoint(x: dx + 8, y: 0)
+                #expect(motion.move([drag], at: lift + 0.09, mode: .trackpad) == [
+                    .dragBegan(drift), .pointer(drag, timestamp: lift + 0.09, dragging: true)
+                ])
+            }
+        }
+    }
+
+    @Test func fingerDriftKeepsLongPressArmed() {
+        var motion = TouchMotion()
+        _ = motion.touchDown([.zero], at: 0)
+        let drift = CGPoint(x: 2.5, y: 0)
+        #expect(motion.move([drift], at: 0.12, mode: .trackpad).isEmpty)
+        #expect(motion.canHold)
+        #expect(motion.hold(at: 0.24) == [.dragBegan(drift)])
+        #expect(motion.touchUp([drift], remaining: [], at: 0.30, mode: .trackpad) == [.dragEnded])
+    }
+
+    @MainActor @Test func crossingTapSlopReanchorsBeforeOnePixelMovementOn5K() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        canvas.frame.size = CGSize(width: 390, height: 720)
+        window.addSubview(canvas)
+        defer { canvas.detach(); canvas.removeFromSuperview() }
+        canvas.configure(size: CGSize(width: 5120, height: 2880), mode: .trackpad, resetCounter: 0, allowsInput: true,
+                         generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+        let cursor = try #require(canvas.layer.sublayers?.dropFirst().first)
+        let initial = cursor.position
+        var motion = TouchMotion()
+        _ = motion.touchDown([.zero], at: 0)
+        #expect(motion.move([CGPoint(x: 6.9, y: 0)], at: 0.01, mode: .trackpad).isEmpty)
+        let anchor = CGPoint(x: 7, y: 0)
+        let first = motion.move([anchor], at: 0.02, mode: .trackpad)
+        #expect(first == [.trackpadBegan(anchor, timestamp: 0.02)])
+        canvas.finishTouch(first)
+        canvas.flushMotion()
+        #expect(cursor.position == initial && client.events.isEmpty)
+        canvas.finishTouch(motion.move([CGPoint(x: 8, y: 0)], at: 0.12, mode: .trackpad))
+        canvas.flushMotion()
+        #expect(client.events == ["pointer:0:2561,1440"])
+    }
+
     @Test func microAdjustmentsAndFastSwipesScaleAcrossDesktops() {
         for desktop in [CGSize(width: 1024, height: 600), CGSize(width: 5120, height: 2880)] {
-            var motion = TouchMotion()
-            _ = motion.touchDown([.zero], at: 0)
             let tiny = CGPoint(x: 1, y: 0)
-            #expect(motion.move([tiny], at: 0.1, mode: .trackpad) == [.pointer(tiny, timestamp: 0.1, dragging: false)])
-            #expect(motion.touchUp([tiny], remaining: [], at: 0.11, mode: .trackpad).isEmpty)
             for viewport in [CGSize(width: 390, height: 720), CGSize(width: 1194, height: 760)] {
                 let transform = ViewportTransform(viewport: viewport, framebuffer: desktop)
                 var trackpad = TrackpadMotion()

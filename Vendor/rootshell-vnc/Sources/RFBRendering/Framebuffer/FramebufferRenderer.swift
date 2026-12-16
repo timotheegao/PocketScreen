@@ -178,6 +178,10 @@ public final class FramebufferRenderer: @unchecked Sendable {
 
             case .desktopSize, .extendedDesktopSize:
                 guard rect.isSuccessfulDesktopResize else { continue }
+                // Discard positions that preceded a resize in this same batch.
+                if Int(rect.width) != framebuffer.width || Int(rect.height) != framebuffer.height {
+                    cursorPosition = nil
+                }
                 handleDesktopResize(width: rect.width, height: rect.height)
                 resizedWidth = rect.width
                 resizedHeight = rect.height

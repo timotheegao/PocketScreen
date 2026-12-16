@@ -7,6 +7,7 @@ struct TouchMotion {
         case click(CGPoint, UInt8)
         case dragBegan(CGPoint)
         case dragEnded
+        case trackpadBegan(CGPoint, timestamp: TimeInterval)
         case pointer(CGPoint, timestamp: TimeInterval, dragging: Bool)
         case scrollBegan(at: CGPoint, delta: CGPoint, timestamp: TimeInterval)
         case scrollChanged(CGPoint, timestamp: TimeInterval)
@@ -74,18 +75,16 @@ struct TouchMotion {
         defer { previous = points }
         switch intent {
         case .single:
-            let travel = distance(first, origin[0])
-            // A deliberate fine adjustment can be smaller than tap slop.
-            // Keep the original threshold for taps, double drags and scrolling.
-            let fineMove = mode == .trackpad && !quickDrag && time - began >= 0.08 && travel >= 1
-            guard travel >= Self.tapSlop || fineMove else { return [] }
+            guard distance(first, origin[0]) >= Self.tapSlop else { return [] }
             if quickDrag {
                 intent = .drag
                 return [.dragBegan(origin[0]), .pointer(first, timestamp: time, dragging: true)]
             }
             if mode == .trackpad {
                 intent = .pointer
-                return [.pointer(first, timestamp: time, dragging: false)]
+                // Start measuring at this sample so tap jitter never becomes
+                // an accelerated jump when the contact becomes a pointer.
+                return [.trackpadBegan(first, timestamp: time)]
             }
             intent = .scroll
             return [.scrollBegan(at: origin[0], delta: subtract(first, origin[0]), timestamp: time)]

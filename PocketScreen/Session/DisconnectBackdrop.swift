@@ -10,7 +10,9 @@ enum DisconnectBackdrop: @unchecked Sendable {
         switch presentation.path {
         case .video:
             guard let frame = session.videoBandRenderer.latestComposedFrame else { return nil }
-            self = .video(frame, presentation.region)
+            // The video surface already contains just the selected display.
+            // Standard surfaces below still use global framebuffer coordinates.
+            self = .video(frame, CGRect(origin: .zero, size: presentation.region.size))
         case .standard:
             let renderer = session.standardFramebufferRenderer
             if let buffer = renderer.latestPresentedSurface?.makeRetainedPixelBufferForReading() {

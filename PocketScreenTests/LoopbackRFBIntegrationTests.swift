@@ -383,6 +383,23 @@ struct LoopbackRFBIntegrationTests {
 }
 
 extension LoopbackRFBIntegrationTests {
+    @Test func resizingLiveFramebufferDiscardsOldCursorPixels() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let replacement = LoopbackRFBServer.Script(fragments: [ProtocolVersion.v3_8.wireBytes()], servesDesktop: true,
+                                                   cursorBeforeResize: (41, 25, gate))
+        let (server, client, profile) = try configuredSession(replacements: [replacement])
+        defer { gate.signal(); client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady && client.framebufferSize.width == 192 }
+        try #require(client.setModes(performance: .standard, sizing: .physical))
+        try await waitUntil { client.framebufferSize.width == 160 && client.remotePointer == CGPoint(x: 41, y: 25) }
+        let generation = client.attemptGeneration
+        gate.signal()
+        try await waitUntil { client.framebufferSize.width == 192 && client.isInputReady }
+        #expect(client.remotePointer == nil)
+        #expect(client.attemptGeneration == generation && server.receivedVersions.count == 3)
+    }
+
     @Test func repeatedSwitchKeepsPixelsUntilFirstReplacementAndReleasesResources() async throws {
         final class Retired {
             weak var client: RootshellSessionClient?

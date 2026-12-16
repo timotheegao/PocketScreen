@@ -73,7 +73,7 @@ struct ConnectionDetailsView: View {
                 } footer: {
                     if client.displaySizingMode == .physical,
                        client.framebufferSize.width * client.framebufferSize.height > CGFloat(MediaPolicy.fullProfilePixelBudget) {
-                        Text("On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Constrained above 4K.")
+                        Text("On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Data Saver (Constrained) above 4K.")
                             .accessibilityIdentifier("details.largeDisplay")
                     }
                 }

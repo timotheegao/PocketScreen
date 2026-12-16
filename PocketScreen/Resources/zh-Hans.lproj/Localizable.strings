@@ -340,5 +340,5 @@
 "Sent to Mac" = "已发送到 Mac";
 "Paste sent to Mac" = "已向 Mac 发送粘贴指令";
 "Mac clipboard copied" = "已复制 Mac 剪贴板";
-"On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Constrained above 4K." = "使用 5K 物理原屏时，macOS 可能将帧率限制在 30 fps。推荐「匹配窗口尺寸」，可享受最高 60 fps 的 2× Retina 画面。超过 4K 时，自动码率会选用「省流稳定」。";
+"On a physical 5K display, macOS may limit video to 30 fps. Choose Match Window for 2× Retina at up to 60 fps. Automatic bitrate uses Data Saver (Constrained) above 4K." = "使用 5K 物理原屏时，macOS 可能将帧率限制在 30 fps。推荐「匹配窗口尺寸」，可享受最高 60 fps 的 2× Retina 画面。超过 4K 时，自动码率会选用「省流稳定」。";
 "Optimizing Display…" = "正在优化画面…";

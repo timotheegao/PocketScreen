@@ -44,6 +44,19 @@ struct LockEvidenceTests {
         #expect(target([field, nickname], reported: nil, visual: false) == nil)
     }
 
+    @Test func chineseTouchIDHintIdentifiesVisualLockWithoutSystemButtons() {
+        for name in ["Lin Xiaoyu", "大大"] {
+            let lines = [line(name, 0.5, 0.40), line("输入密码", 0.5, 0.30),
+                         line("使用触控 ID 或输入密码", 0.5, 0.22)]
+            #expect(target(lines, reported: false)?.point == CGPoint(x: 500, y: 560))
+            #expect(target(lines, reported: false, visual: false) == nil)
+            #expect(target(lines + [line("登录", 0.5, 0.15)], reported: false) == nil)
+        }
+        let traditional = [line("大大", 0.5, 0.40), line("輸入密碼", 0.5, 0.30),
+                           line("使用觸控 ID 或輸入密碼", 0.5, 0.22)]
+        #expect(target(traditional, reported: false)?.point == CGPoint(x: 500, y: 560))
+    }
+
     @Test func rejectsConflictingUsersAndEmbeddedWebForms() {
         let field = line("Enter Password", 0.5, 0.32)
         let user = line("Lin Xiaoyu", 0.5, 0.4)

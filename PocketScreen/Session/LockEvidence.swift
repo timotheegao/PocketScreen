@@ -92,7 +92,7 @@ struct LockEvidence {
                          "访客用户", "訪客使用者", "://", "www.", "sign in", "log in", "sign up", "forgot password",
                          "email", "username", "remember me", "登录", "登入", "注册", "邮箱", "用户名", "忘记密码"]
         guard !text.contains(where: { line in
-            !accountKey(line).contains("touchid") && conflicts.contains(where: line.contains)
+            !isTouchID(line) && conflicts.contains(where: line.contains)
         }) else { return nil }
 
         let systemActions: Set = ["restart", "shut down", "sleep", "cancel", "重新启动", "关机", "睡眠", "取消",
@@ -102,10 +102,10 @@ struct LockEvidence {
         let nearby = readable.filter {
             abs($0.bounds.midX - field.bounds.midX) <= 0.15 && abs($0.bounds.midY - field.bounds.midY) < 0.2
         }
-        let touchID = nearby.contains { $0.confidence >= 0.8 && accountKey($0.text).contains("touchid") }
+        let touchID = nearby.contains { $0.confidence >= 0.8 && isTouchID($0.text) }
         let captions = readable.filter {
             $0.bounds.midY > field.bounds.maxY && $0.bounds.midY < field.bounds.midY + 0.20
-                && !accountKey($0.text).contains("touchid") && !systemActions.contains(normalize($0.text))
+                && !isTouchID($0.text) && !systemActions.contains(normalize($0.text))
         }
         // A row of labels beneath different avatars is ambiguous even if one
         // label matches the saved account. Never select between users.
@@ -128,6 +128,11 @@ struct LockEvidence {
         // origin. Only CanvasPresentation.coordinates adds the RFB origin.
         return UnlockTarget(generation: generation, episode: episode, region: region,
                             point: CGPoint(x: field.bounds.midX * region.width, y: (1 - field.bounds.midY) * region.height))
+    }
+
+    private static func isTouchID(_ text: String) -> Bool {
+        let key = accountKey(text)
+        return key.contains("touchid") || key.contains("触控id") || key.contains("觸控id")
     }
 
     private static func accountKey(_ text: String) -> String {

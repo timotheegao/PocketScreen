@@ -18,6 +18,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var holdOffer = false
         var firstFrameGate: DispatchSemaphore?
         var cursorPosition: (UInt16, UInt16)?
+        var cursorBeforeResize: (x: UInt16, y: UInt16, gate: DispatchSemaphore)?
     }
 
     enum Input: Equatable {
@@ -154,6 +155,14 @@ final class LoopbackRFBServer: @unchecked Sendable {
         try send(update, to: client)
     }
 
+    private func sendCursor(_ x: UInt16, _ y: UInt16, to client: Int32) throws {
+        var update = Data([0, 0, 0, 1])
+        withUnsafeBytes(of: x.bigEndian) { update.append(contentsOf: $0) }
+        withUnsafeBytes(of: y.bigEndian) { update.append(contentsOf: $0) }
+        update.append(contentsOf: [0, 0, 0, 0, 0, 0, 4, 76]) // Apple 1100
+        try send(update, to: client)
+    }
+
     private func readClientMessages(_ client: Int32, script: Script) throws {
         var requestedFrames = 0
         while true {
@@ -168,15 +177,15 @@ final class LoopbackRFBServer: @unchecked Sendable {
                 requestedFrames += 1
                 if requestedFrames == 1, let gate = script.firstFrameGate,
                    gate.wait(timeout: .now() + 5) == .timedOut { throw Fault.system(ETIMEDOUT) }
-                if requestedFrames == 2, let (x, y) = script.cursorPosition {
-                    var update = Data([0, 0, 0, 1])
-                    withUnsafeBytes(of: x.bigEndian) { update.append(contentsOf: $0) }
-                    withUnsafeBytes(of: y.bigEndian) { update.append(contentsOf: $0) }
-                    update.append(contentsOf: [0, 0, 0, 0, 0, 0, 4, 76]) // Apple 1100
-                    try send(update, to: client)
+                if requestedFrames == 2, let cursor = script.cursorBeforeResize {
+                    try sendCursor(cursor.x, cursor.y, to: client)
+                    if cursor.gate.wait(timeout: .now() + 5) == .timedOut { throw Fault.system(ETIMEDOUT) }
                 }
                 if script.loginWindow && requestedFrames == 2 { try sendLoginWindow(true, to: client) }
                 if script.sendsFrames, requestedFrames <= 2 { try sendFrame(to: client, resize: requestedFrames == 2, extendedDesktop: script.extendedDesktop) }
+                if requestedFrames == 2, let (x, y) = script.cursorPosition {
+                    try sendCursor(x, y, to: client)
+                }
             case 4:
                 let body = try receive(7, from: client)
                 let keysym = (UInt32(word(body, at: 3)) << 16) | UInt32(word(body, at: 5))
