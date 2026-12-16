@@ -1,4 +1,4 @@
-import CoreGraphics
+import UIKit
 import Testing
 @testable import PocketScreen
 
@@ -20,19 +20,88 @@ struct LockEvidenceTests {
         #expect(evidence.signal.episode == 2)
     }
 
-    @Test func passwordLabelNeedsMatchingAccountAndProducesLocalPixels() {
-        let field = LockEvidence.Line(text: "输入密码", confidence: 0.95,
-                                     bounds: CGRect(x: 0.4, y: 0.25, width: 0.2, height: 0.1))
-        let user = LockEvidence.Line(text: "Studio", confidence: 0.95,
-                                    bounds: CGRect(x: 0.45, y: 0.36, width: 0.1, height: 0.04))
-        let region = CGRect(x: 1920, y: 20, width: 1000, height: 800)
-        func target(_ lines: [LockEvidence.Line], reported: Bool = true) -> UnlockTarget? {
-            LockEvidence.target(lines, username: "studio", reported: reported, visualPrompt: true,
-                                region: region, generation: 3, episode: 8)
+    private func line(_ text: String, _ x: CGFloat, _ y: CGFloat, confidence: Float = 0.95) -> LockEvidence.Line {
+        .init(text: text, confidence: confidence, bounds: CGRect(x: x - 0.05, y: y - 0.015, width: 0.10, height: 0.03))
+    }
+
+    private func target(_ lines: [LockEvidence.Line], reported: Bool? = true, visual: Bool = true) -> UnlockTarget? {
+        LockEvidence.target(lines, username: "linxiaoyu", reported: reported, visualPrompt: visual,
+                            region: CGRect(x: 1920, y: 20, width: 1000, height: 800), generation: 3, episode: 8)
+    }
+
+    @Test func fullNameAndSingleUserNickname() {
+        let field = line("输入密码", 0.5, 0.30)
+        let nickname = line("大大", 0.5, 0.40)
+        for name in ["Lin Xiaoyu", "LIN Xiao-Yu", "lin.xiao_yu"] {
+            #expect(target([field, line(name, 0.5, 0.40)], reported: false)?.point == CGPoint(x: 500, y: 560))
         }
-        #expect(target([field, user])?.point == CGPoint(x: 500, y: 560))
-        #expect(target([field]) == nil)
-        #expect(target([field, field, user]) == nil)
-        #expect(target([field, user], reported: false) == nil)
+        #expect(target([field, nickname], visual: false) != nil)
+        #expect(target([field], visual: false) != nil)
+        #expect(target([field, nickname, line("Use Touch ID", 0.5, 0.22)], reported: false) != nil)
+        #expect(target([field, nickname, line("睡眠", 0.3, 0.08), line("重新启动", 0.5, 0.08)], reported: nil) != nil)
+        #expect(target([field, nickname], reported: false) == nil)
+        #expect(target([line("输入密码", 0.5, 0.09), line("大大", 0.5, 0.15)], reported: false) != nil)
+        #expect(target([field, nickname], reported: nil, visual: false) == nil)
+    }
+
+    @Test func rejectsConflictingUsersAndEmbeddedWebForms() {
+        let field = line("Enter Password", 0.5, 0.32)
+        let user = line("Lin Xiaoyu", 0.5, 0.4)
+        #expect(target([field, user, line("Visitor", 0.7, 0.4)]) == nil)
+        #expect(target([field, user, line("Switch User", 0.9, 0.05)]) == nil)
+        #expect(target([field, user, line("Password", 0.9, 0.83)]) == nil)
+        #expect(target([line("Password", 0.5, 0.32, confidence: 0.79), user]) == nil)
+        #expect(target([field, user, line("Sign In", 0.5, 0.24)], reported: false) == nil)
+        #expect(target([field, user, line("https://example.org", 0.4, 0.85)]) == nil)
+        #expect(target([field, user, line("Email", 0.4, 0.55), line("Touch ID", 0.5, 0.22)]) == nil)
+    }
+
+    @Test func mapsNormalizedFieldToRFBOnce() throws {
+        for region in [CGRect(x: 0, y: 0, width: 5120, height: 2880),
+                       CGRect(x: 1920, y: 20, width: 1280, height: 800),
+                       CGRect(x: 1920, y: 20, width: 2560, height: 1600)] {
+            let target = try #require(LockEvidence.target([line("Password", 0.45, 0.25)], username: "studio",
+                                                         reported: true, visualPrompt: false, region: region,
+                                                         generation: 3, episode: 8))
+            let (x, y) = CanvasPresentation(path: .standard, region: region).coordinates(target.point)
+            #expect(x == UInt16(region.minX + region.width * 0.45))
+            #expect(y == UInt16(region.minY + region.height * 0.75))
+        }
+    }
+
+    @Test @MainActor func visionOnRetinaLockAndDesktop() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2560, height: 1440), format: format)
+        let region = CGRect(x: 320, y: 80, width: 5120, height: 2880)
+        func inspect(menu: Bool) throws -> UnlockTarget? {
+            let image = renderer.image { context in
+                UIColor.darkGray.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 2560, height: 1440))
+                func draw(_ text: NSString, center: CGPoint, size: CGFloat) {
+                    let style: [NSAttributedString.Key: Any] = [.foregroundColor: UIColor.white,
+                                                              .font: UIFont.systemFont(ofSize: size)]
+                    let bounds = text.size(withAttributes: style)
+                    text.draw(at: CGPoint(x: center.x - bounds.width / 2, y: center.y - bounds.height / 2),
+                              withAttributes: style)
+                }
+                draw("Studio", center: CGPoint(x: 1280, y: 1230), size: 26)
+                draw("Enter Password", center: CGPoint(x: 1280, y: 1280), size: 18)
+                if menu {
+                    draw("Finder    File    Edit    View    Window    Help", center: CGPoint(x: 300, y: 18), size: 20)
+                }
+            }
+            let pixels = try #require(image.cgImage)
+            #expect(pixels.width == 5120 && pixels.height == 2880)
+            let frame = DesktopEvidence.image(pixels)
+            #expect(frame.menuBarDetected() == menu)
+            return LockEvidence.inspect(frame, username: "studio", reported: true, visualPrompt: false,
+                                        region: region, generation: 1, episode: 1)
+        }
+        let found = try #require(try inspect(menu: false))
+        let (x, y) = CanvasPresentation(path: .standard, region: region).coordinates(found.point)
+        #expect(abs(Int(x) - 2880) <= 8)
+        #expect(abs(Int(y) - 2640) <= 8)
+        #expect(try inspect(menu: true) == nil)
     }
 }

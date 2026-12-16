@@ -397,6 +397,8 @@ final class PocketScreenUITests: XCTestCase {
         let events = eventLog(app).split(separator: " ")
         XCTAssertTrue(events.last?.hasPrefix("pointer:0:") == true)
         XCTAssertNotEqual(events.last, "pointer:0:640,416")
+        app.typeKey("d", modifierFlags: [])
+        waitForEvent("down:64 up:64", in: app)
     }
 
     func testLandscapeZoomAndKeyboardLayout() {
@@ -416,6 +418,8 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(landscape.evaluate(with: nil), "Expected a landscape canvas, got \(canvas.frame)")
         canvas.pinch(withScale: 2.1, velocity: 0.9)
         attachScreenshot("Landscape Zoom")
+        app.typeKey("z", modifierFlags: [])
+        waitForEvent("down:7a up:7a", in: app)
         app.buttons["remote.keyboard"].tap()
         XCTAssertTrue(app.buttons["key.ff1b"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["key.ff53"].isHittable)
@@ -482,6 +486,9 @@ final class PocketScreenUITests: XCTestCase {
             point.rightClick()
             waitForEvent("pointer:4:", in: app)
         }
+        canvas.tap()
+        app.typeKey("t", modifierFlags: [])
+        waitForEvent("down:74 up:74", in: app)
         canvas.tap(withNumberOfTaps: 1, numberOfTouches: 2)
         waitForEvent("pointer:4:", in: app)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
@@ -702,16 +709,91 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertEqual(audio.label, copy("播放 Mac 音频", "Play Mac Audio"))
         audio.tap()
         XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))
+        let notice = app.staticTexts["remote.notice"]
+        XCTAssertEqual(notice.label, copy("Mac 音频已开启", "Mac audio on"))
+        attachScreenshot("Audio On")
         audio.tap()
         XCTAssertEqual(audio.value as? String, copy("已静音", "Muted"))
+        XCTAssertEqual(notice.label, copy("Mac 音频已静音", "Mac audio muted"))
         XCTAssertFalse(app.keyboards.firstMatch.exists)
         attachScreenshot("Audio")
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 4))
         app.buttons["remote.status"].tap()
         XCTAssertTrue(app.navigationBars[copy("画面与连接", "Display & Connection")].waitForExistence(timeout: 5))
         let bitrate = app.buttons["details.bitrate"]
         reveal(bitrate, in: app)
         XCTAssertTrue(bitrate.exists)
         attachScreenshot("Bitrate")
+    }
+
+    func testStandardAudioExplainsWhyItCannotPlay() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop"]
+        launch(app)
+        let audio = app.buttons["remote.audio"]
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
+        audio.tap()
+        let notice = app.staticTexts["remote.notice"]
+        XCTAssertEqual(notice.label, copy("标准模式下无法播放 Mac 音频。", "Audio is unavailable in Standard mode."))
+        attachScreenshot("Audio Standard")
+        audio.tap()
+        XCTAssertEqual(notice.label, audio.value as? String)
+    }
+
+    func testAudioAndHardwareFocusReturnAfterDisplayChange() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-audio-fixture", "routeLost"]
+        launch(app)
+        let audio = app.buttons["remote.audio"]
+        XCTAssertTrue(audio.waitForExistence(timeout: 5))
+        XCTAssertEqual(audio.label, copy("恢复播放 Mac 音频", "Resume Mac Audio"))
+        audio.tap()
+        XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))
+        app.buttons["remote.status"].tap()
+        app.buttons["details.sizing"].tap()
+        app.buttons[copy("物理原屏", "Use Mac Display Size")].tap()
+        app.buttons["details.apply"].tap()
+        app.buttons[copy("完成", "Done")].tap()
+        XCTAssertFalse(app.buttons["remote.reconnect"].exists)
+        XCTAssertFalse(app.buttons["remote.back"].exists)
+        let highPerformance = copy("高性能", "High Performance")
+        XCTAssertTrue(app.buttons["remote.status"].wait(for: \.label, toEqual: highPerformance, timeout: 6))
+        XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))
+        app.typeKey("r", modifierFlags: [])
+        waitForEvent("down:72 up:72", in: app)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
+
+    func testStandaloneShortcutsRotateAndReleaseLockedModifierOnClose() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        let original = canvas.value as? String
+        app.buttons[copy("更多操作", "More Actions")].tap()
+        app.buttons[copy("快捷键", "Shortcuts")].tap()
+        let close = app.buttons["key.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(close.isHittable)
+        XCTAssertEqual(canvas.value as? String, original)
+        let command = app.buttons["key.modifier.Command"]
+        command.doubleTap()
+        waitForEvent("down:ffeb", in: app)
+        XCTAssertEqual(command.value as? String, copy("已锁定", "Locked"))
+        attachScreenshot("Shortcuts Locked")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        let escape = app.buttons["key.ff1b"]
+        XCTAssertEqual(command.frame.midY, escape.frame.midY, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(close.frame.minY, canvas.frame.maxY - 1)
+        attachScreenshot("Shortcuts Landscape")
+        close.tap()
+        waitForEvent("up:ffeb", in: app)
+        XCTAssertFalse(close.exists)
+        app.typeKey("k", modifierFlags: [])
+        waitForEvent("down:6b up:6b", in: app)
     }
 
     func testUnlockCardDismissalRemembersEpisode() {
@@ -723,6 +805,10 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertEqual(unlock.label, copy("使用面容 ID 一键解锁", "Unlock with Face ID"))
         XCTAssertFalse(eventLog(app).contains("auth"))
         attachScreenshot("Locked")
+        app.buttons["remote.audio"].tap()
+        XCTAssertEqual(app.staticTexts["remote.notice"].label,
+                       copy("解锁 Mac 后可恢复播放。", "Audio can resume when your Mac is unlocked."))
+        attachScreenshot("Audio Locked")
         unlock.tap()
         waitForEvent("auth", in: app)
         XCTAssertFalse(eventLog(app).contains("fill"))
@@ -766,8 +852,25 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertFalse(eventLog(app).contains("clipboard:send"))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         attachScreenshot("Clipboard")
+        XCTAssertTrue(paste.isHittable)
+        XCTAssertGreaterThanOrEqual(paste.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(paste.frame.height, 44)
         paste.tap()
         waitForEvent("clipboard:send down:ffeb down:76 up:76 up:ffeb", in: app)
+        let notice = app.staticTexts["remote.notice"]
+        XCTAssertEqual(notice.label, copy("已向 Mac 发送粘贴指令", "Paste sent to Mac"))
+        attachScreenshot("Clipboard Paste")
+        let send = app.buttons["clipboard.send"]
+        XCTAssertTrue(send.isHittable)
+        send.tap()
+        XCTAssertEqual(notice.label, copy("已发送到 Mac", "Sent to Mac"))
+        XCTAssertEqual(eventLog(app).components(separatedBy: "down:76").count, 2)
+        let get = app.buttons["clipboard.get"]
+        if !get.isHittable { send.swipeLeft() }
+        get.tap()
+        XCTAssertTrue(notice.wait(for: \.label, toEqual: copy("已复制 Mac 剪贴板", "Mac clipboard copied"), timeout: 2))
+        XCTAssertFalse(notice.label.contains("Synthetic"))
+        attachScreenshot("Clipboard Get")
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 

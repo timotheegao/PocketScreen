@@ -23,7 +23,7 @@ enum MediaPolicy {
         let adaptive: Bool
         let sizing: DisplaySizingMode
         let bandwidth: ResolvedBandwidth
-        var receivesAudio: Bool { adaptive && sizing == .matchClient }
+        var receivesAudio: Bool { adaptive }
     }
 
     static func plan(

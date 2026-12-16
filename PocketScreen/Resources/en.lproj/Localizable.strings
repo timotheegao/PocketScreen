@@ -244,7 +244,6 @@
 "Waiting for Video" = "Waiting for Video";
 "Waiting for Mac Audio" = "Waiting for Mac Audio";
 "Audio is unavailable in Standard mode." = "Audio is unavailable in Standard mode.";
-"Choose Match Window to play Mac audio." = "Choose Match Window to play Mac audio.";
 "Audio can resume when your Mac is unlocked." = "Audio can resume when your Mac is unlocked.";
 "Audio Interrupted" = "Audio Interrupted";
 "Tap to resume audio." = "Tap to resume audio.";
@@ -276,8 +275,6 @@
 "Automatically Receive Mac Clipboard" = "Automatically Receive Mac Clipboard";
 "New items copied on your Mac replace this device’s clipboard while you’re viewing the desktop. Items on this device are sent only when you tap Paste." = "New items copied on your Mac replace this device’s clipboard while you’re viewing the desktop. Items on this device are sent only when you tap Paste.";
 "Manual Clipboard Only" = "Manual Clipboard Only";
-"Queued for Your Mac" = "Queued for Your Mac";
-"Copied to This Device" = "Copied to This Device";
 "Waiting for the Mac clipboard…" = "Waiting for the Mac clipboard…";
 "Couldn’t confirm the transfer. Check the Mac clipboard before pasting." = "Couldn’t confirm the transfer. Check the Mac clipboard before pasting.";
 "The Mac clipboard didn’t respond. Try again." = "The Mac clipboard didn’t respond. Try again.";
@@ -337,3 +334,9 @@
 "Direct Connection" = "Direct Connection";
 "Simulate Disconnect" = "Simulate Disconnect";
 "Prepare Clipboard Fixture" = "Prepare Clipboard Fixture";
+"Mac audio on" = "Mac audio on";
+"Mac audio muted" = "Mac audio muted";
+"Hide Shortcuts" = "Hide Shortcuts";
+"Sent to Mac" = "Sent to Mac";
+"Paste sent to Mac" = "Paste sent to Mac";
+"Mac clipboard copied" = "Mac clipboard copied";

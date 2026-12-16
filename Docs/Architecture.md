@@ -12,9 +12,9 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 ## Media and clipboard
 
-`MediaPolicy` chooses the bandwidth profile from the selected route and network cost. `RemoteAudioController` grants local playback only after a current High Performance frame, while the page is active, unlocked, and configured for Match Window. The package owns the iOS audio session.
+`MediaPolicy` chooses the bandwidth profile from the selected route and network cost. `RemoteAudioController` grants local playback only after a current High Performance frame, while the page is active and the Mac is unlocked. Both Match Window and a single physical display use the same playback gate. The package owns the iOS audio session and renders 48 kHz stereo AAC-ELD with 480 frames per RTP payload. Muting flushes the renderer. Resuming anchors a fresh timeline to the next accepted packet.
 
-`RemoteClipboard` manages foreground eligibility and matches Apple request IDs before sending a paste chord. The system paste control delivers local items through item providers. Incoming items are written to the local-only pasteboard.
+`RemoteClipboard` manages foreground eligibility and matches Apple request IDs before sending a paste chord. The system paste control delivers local items through item providers. Incoming items are written to the local-only pasteboard. Manual transfers publish short, content-free confirmations or errors. Automatic updates are silent.
 
 ## Presentation and input
 
@@ -26,4 +26,4 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 ## Test fixtures
 
-The in-process session fixtures exercise the host list, errors, view state, and input without a remote Mac. The loopback RFB server exercises real local TCP connections, including fragmented banners, authentication outcomes, and framebuffer updates. The simulator suite requires no host Mac with Screen Sharing enabled.
+The in-process session fixtures exercise the host list, errors, view state, and input without a remote Mac. The loopback RFB server exercises real local TCP connections, including fragmented banners, authentication outcomes, and framebuffer updates. The simulator suite also encodes a tone with AudioToolbox, drives the AVFoundation sample buffer renderer across two playback intervals, and checks Vision against a synthetic 5K image. It requires no host Mac with Screen Sharing enabled.

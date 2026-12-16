@@ -3,6 +3,7 @@ import SwiftUI
 struct KeyboardAccessoryBar: View {
     let keyboard: RemoteKeyboard
     let onInput: () -> Void
+    var close: (() -> Void)?
     @State private var group = Group.common
 
     private enum Group: String, CaseIterable {
@@ -30,13 +31,15 @@ struct KeyboardAccessoryBar: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if geometry.size.width >= 534 {
-                HStack(spacing: 8) { modifierKeys; keys }
-            } else {
-                VStack(spacing: 3) { modifierKeys; keys }
+            SwiftUI.Group {
+                if geometry.size.width >= 534 {
+                    HStack(spacing: 8) { modifierKeys; keys }
+                } else {
+                    VStack(spacing: 3) { modifierKeys; keys }
+                }
             }
+            .padding(.horizontal, 4)
         }
-        .padding(.horizontal, 4)
         .buttonStyle(.plain)
         .environment(\.colorScheme, .dark)
     }
@@ -50,7 +53,14 @@ struct KeyboardAccessoryBar: View {
                     onInput()
                     keyboard.toggle(modifier)
                 } label: {
-                    cap(modifier.rawValue + (locked ? " ▣" : ""), selected: selected)
+                    cap(modifier.rawValue, selected: selected)
+                        .overlay(alignment: .topTrailing) {
+                            if locked {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(3)
+                            }
+                        }
                 }
                 .accessibilityLabel(String(localized: String.LocalizationValue(modifier.label)))
                 .accessibilityValue(locked ? String(localized: "Locked") : selected ? String(localized: "Use Once") : "")
@@ -73,6 +83,13 @@ struct KeyboardAccessoryBar: View {
             }
             .accessibilityLabel(Text(group.title))
             .accessibilityIdentifier("key.groups")
+            if let close {
+                Button(action: close) {
+                    Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(Text("Hide Shortcuts"))
+                .accessibilityIdentifier("key.close")
+            }
         }
     }
 
@@ -154,25 +171,24 @@ struct ClipboardControls: View {
             pasteControl(.sendOnly, title: "Send Only")
             Button {
                 clipboard.getFromMac()
-            } label: { Label("Get Mac Clipboard", systemImage: "arrow.down.document").labelStyle(.iconOnly) }
-            .frame(minWidth: 44, minHeight: 44)
+            } label: {
+                Label("Get Mac Clipboard", systemImage: "arrow.down.document")
+                    .font(.caption).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
             .disabled(!clipboard.canGet)
             .accessibilityIdentifier("clipboard.get")
             Button {
                 keyboard.chord(0x76, modifiers: [.command])
-            } label: { Text("⌘V") }
-            .frame(minWidth: 44, minHeight: 44)
+            } label: { Text("⌘V").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
             .accessibilityLabel(Text("Paste Current Mac Clipboard"))
-            if let status = clipboard.status {
-                Text(status).font(.caption)
-            }
         }
+        .foregroundStyle(.white)
     }
 
     private func pasteControl(_ intent: ClipboardIntent, title: LocalizedStringKey) -> some View {
         HStack(spacing: 4) {
-            RemotePasteControl(clipboard: keyboard.clipboard, intent: intent).frame(width: 48, height: 36)
-            Text(title).font(.caption)
+            RemotePasteControl(clipboard: keyboard.clipboard, intent: intent)
+            Text(title).font(.caption).fixedSize()
         }
     }
 }

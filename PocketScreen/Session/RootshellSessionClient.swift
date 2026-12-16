@@ -439,7 +439,11 @@ final class RootshellSessionClient: RemoteSessionClient {
         inspectingUnlock = true
         let inspection = unlockInspection
         defer {
-            if inspection == unlockInspection { inspectingUnlock = false }
+            if inspection == unlockInspection {
+                inspectingUnlock = false
+                // Cancellation or a rejected target must not suspend desktop detection.
+                if session === active, lockIndicated { scheduleDisplayCheck(active) }
+            }
         }
         let generation = attemptGeneration
         let signal = lockSignal

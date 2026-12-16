@@ -164,7 +164,8 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         self.playbackTimingSink = playbackTimingSink
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Double(AppleRemoteAudioRTPDepacketizer.sampleRate),
-            mFormatID: kAudioFormatMPEG4AAC_ELD_SBR,
+            // Mode 8 negotiates useSBR=false and a 10 ms access unit.
+            mFormatID: kAudioFormatMPEG4AAC_ELD,
             mFormatFlags: 0,
             mBytesPerPacket: 0,
             mFramesPerPacket: UInt32(
@@ -295,6 +296,14 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         let underrunCount: UInt64
         let isRunning: Bool
         let rendererFailed: Bool
+        let formatID: AudioFormatID
+        let phase: PlaybackPhase
+        let status: AVQueuedSampleBufferRenderingStatus
+        let error: String?
+        let rate: Float
+        let time: CMTime
+        let muted: Bool
+        let queuedUnits: Int
         let prerollAccessUnitTarget: Int
         let rateAdjustmentCount: UInt64
         let backlogDropCount: UInt64
@@ -306,6 +315,10 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
                 underrunCount: underrunCount,
                 isRunning: isRunning,
                 rendererFailed: renderer.status == .failed,
+                formatID: CMFormatDescriptionGetMediaSubType(formatDescription),
+                phase: phase, status: renderer.status, error: renderer.error?.localizedDescription,
+                rate: synchronizer.rate, time: synchronizer.currentTime(), muted: renderer.isMuted,
+                queuedUnits: enqueuedAccessUnitCount,
                 prerollAccessUnitTarget: prerollAccessUnitTarget,
                 rateAdjustmentCount: rateAdjustmentCount,
                 backlogDropCount: backlogDropCount)
@@ -335,7 +348,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
             if !hasLoggedFirstPacket {
                 hasLoggedFirstPacket = true
                 log.info(
-                    "Receiving 48 kHz stereo AAC-ELD/SBR audio: "
+                    "Receiving 48 kHz stereo AAC-ELD audio: "
                         + "ssrc=0x\(String(packet.ssrc, radix: 16)) "
                         + "accessUnits=\(packet.accessUnits.count)")
             }

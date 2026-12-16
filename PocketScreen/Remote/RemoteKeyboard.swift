@@ -131,10 +131,11 @@ final class RemoteKeyboard {
         enqueue(.target([keysym], modifiers, explicit: true))
     }
 
-    func verifiedPaste() {
-        guard !hasPhysicalKeys else { return }
+    func verifiedPaste() -> Bool {
+        guard !hasPhysicalKeys, client.isInputReady, generation == client.attemptGeneration else { return false }
         releaseAll()
         chord(0x76, modifiers: [.command])
+        return true
     }
 
     func spotlight() { chord(32, modifiers: [.command]) }

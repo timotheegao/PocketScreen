@@ -19,11 +19,18 @@ struct RemoteDesktopScreen: View {
     @State private var inputEpoch: UInt64 = 0
     @State private var showMore = false
     @State private var showShortcuts = false
+    @State private var wideShortcuts = false
     @State private var showReconnectPassword = false
     @State private var modalTransition = false
     @State private var pendingPassword: PendingPassword?
     @State private var pendingSpotlight = false
     @State private var preferenceError = false
+    @State private var notice: Notice?
+
+    private struct Notice {
+        let id = UUID()
+        let message: String
+    }
 
     @MainActor private final class PendingPassword {
         let value: String
@@ -76,7 +83,8 @@ struct RemoteDesktopScreen: View {
                 ZStack {
                     RemoteCanvasView(client: client, presentation: client.presentation, generation: client.attemptGeneration, mode: mode,
                                      resetCounter: resetCounter, allowsInput: canvasInput,
-                                     coveredBelow: keyboardVisible || unlockVisible, fillingPassword: fill != nil, onInteraction: cancelFill)
+                                     coveredBelow: keyboardVisible || unlockVisible || showShortcuts,
+                                     fillingPassword: fill != nil, onInteraction: cancelFill)
                     if scenePhase == .active, !client.isInputReady, let backdrop = client.disconnectedBackdrop {
                         Image(decorative: backdrop, scale: 1)
                             .resizable().scaledToFill()
@@ -86,10 +94,10 @@ struct RemoteDesktopScreen: View {
                     if scenePhase != .active {
                         Color(red: 0.055, green: 0.065, blue: 0.09)
                     }
-                    if !client.isInputReady && client.state == .connected && scenePhase == .active {
+                    if !client.isInputReady && client.state == .connected && !isSwitching && scenePhase == .active {
                         ProgressView(String(localized: "Waiting for Mac Desktop…")).tint(.white).foregroundStyle(.white)
                     }
-                    if client.state != .connected && !isSwitching && scenePhase == .active {
+                    if showsConnectionIssue && scenePhase == .active {
                         VStack(spacing: 14) {
                             Label(connectionIssue.title, systemImage: "bolt.horizontal.circle")
                                 .font(.headline)
@@ -98,15 +106,11 @@ struct RemoteDesktopScreen: View {
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                             if let run {
-                                if run.phase == .dialing {
-                                    ProgressView(String(localized: "Looking for a connection…"))
-                                } else {
-                                    Button(needsCredential ? String(localized: "Reenter Password") : String(localized: "Reconnect")) {
-                                        run.retry(.user)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .accessibilityIdentifier("remote.reconnect")
+                                Button(needsCredential ? String(localized: "Reenter Password") : String(localized: "Reconnect")) {
+                                    run.retry(.user)
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("remote.reconnect")
                                 if let error = run.error { Text(error).font(.footnote) }
                             }
                             if connectionIssue.offersSettings, let url = URL(string: UIApplication.openSettingsURLString) {
@@ -130,8 +134,9 @@ struct RemoteDesktopScreen: View {
                                    manual: { cancelFill(); keyboardVisible = false; unlockVisible = true; refreshInput() },
                                    dismiss: { dismissedEpisode = client.lockSignal.episode; cancelFill() })
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                    } else if case .reconnecting(let standard) = client.state {
-                        ProgressView(standard ? String(localized: "Switching to Standard Quality") : String(localized: "Reconnecting"))
+                    } else if isSwitching && scenePhase == .active {
+                        ProgressView(reconnectingTitle)
+                            .accessibilityIdentifier("remote.reconnecting")
                             .font(.footnote)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
@@ -140,15 +145,35 @@ struct RemoteDesktopScreen: View {
                             .allowsHitTesting(false)
                     }
                 }
+                .overlay(alignment: cardVisible || isSwitching ? .bottom : .top) {
+                    if let notice, scenePhase == .active, !blockingPresentation {
+                        Text(notice.message)
+                            .font(.subheadline.weight(.medium))
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(.black.opacity(0.85), in: Capsule())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 36)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("remote.notice")
+                            .transition(.opacity)
+                    }
+                }
             }
-            if showShortcuts && !keyboardVisible && client.isInputReady {
-                KeyboardAccessoryBar(keyboard: keyboard) { cancelFill() }
-                    .frame(height: horizontalSizeClass == .regular ? 52 : 99)
+            if showShortcuts && !keyboardVisible && !unlockVisible && client.isInputReady {
+                KeyboardAccessoryBar(keyboard: keyboard, onInput: cancelFill, close: {
+                    keyboard.releaseAll()
+                    showShortcuts = false
+                })
+                .frame(height: wideShortcuts ? 52 : 99)
             }
             if unlockVisible && !keyboardVisible && client.isInputReady {
                 unlockPanel.fixedSize(horizontal: false, vertical: true)
             }
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 534 } action: { wideShortcuts = $0 }
         .overlay(alignment: .bottom) {
             if preferenceError && scenePhase == .active {
                 VStack {
@@ -158,10 +183,6 @@ struct RemoteDesktopScreen: View {
                 }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             } else if let message = run?.error, client.isInputReady, scenePhase == .active {
                 Text(message).padding().background(.regularMaterial, in: Capsule())
-            } else if let message = keyboard.status, client.isInputReady, scenePhase == .active {
-                Text(message).font(.footnote).padding(10)
-                    .background(.regularMaterial, in: Capsule())
-                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -188,6 +209,21 @@ struct RemoteDesktopScreen: View {
             attachClipboardKeyboard()
             refreshPasswordAvailability()
             refreshInput()
+        }
+        .onChange(of: client.clipboard.feedback) { _, feedback in
+            if let feedback { showNotice(feedback.message) }
+        }
+        .onChange(of: keyboard.status) { _, message in
+            if let message { showNotice(message) }
+        }
+        .onChange(of: client.audioState) { _, state in
+            if state == .unavailable && client.isInputReady { showNotice(state.title) }
+        }
+        .task(id: notice?.id) {
+            guard let id = notice?.id else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard notice?.id == id else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { notice = nil }
         }
         .onChange(of: scenePhase) { _, phase in
             client.setCanvasActive(phase == .active)
@@ -244,7 +280,7 @@ struct RemoteDesktopScreen: View {
             attached = false
             run?.pageAttached = false
             client.setPageAttached(false)
-            client.clipboard.paste = {}
+            client.clipboard.paste = { false }
             cancelSensitiveInput()
         }
         .sheet(isPresented: $showDiagnostics, onDismiss: finishModal) {
@@ -282,9 +318,27 @@ struct RemoteDesktopScreen: View {
         return ConnectionIssue(error, profile: profile, currentRoute: client.failedRoute ?? client.diagnostics?.endpoint.kind)
     }
 
+    private var showsConnectionIssue: Bool {
+        guard run?.phase != .dialing else { return false }
+        switch client.state {
+        case .failed, .disconnected: return true
+        default: return false
+        }
+    }
+
     private var isSwitching: Bool {
-        if case .reconnecting = client.state { return true }
-        return false
+        if run?.phase == .dialing { return true }
+        switch client.state {
+        case .connecting, .reconnecting: return true
+        default: return false
+        }
+    }
+
+    private var reconnectingTitle: String {
+        if case .reconnecting(toStandard: true) = client.state {
+            return String(localized: "Switching to Standard Quality")
+        }
+        return String(localized: "Reconnecting")
     }
 
     private var modeTitle: String {
@@ -487,23 +541,37 @@ struct RemoteDesktopScreen: View {
     private var needsCredential: Bool { run?.issue == .authentication || run?.issue == .missingPassword }
 
     private var audioButtonTitle: String {
-        if client.audioState == .needsResume || client.audioState == .interrupted {
-            return String(localized: "Resume Mac Audio")
+        switch client.audioState {
+        case .needsResume, .interrupted: String(localized: "Resume Mac Audio")
+        case .standard, .locked, .unavailable: String(localized: "Mac Audio")
+        case .off: String(localized: "Play Mac Audio")
+        default: String(localized: "Mute Mac Audio")
         }
-        return client.preferences.playRemoteAudio ? String(localized: "Mute Mac Audio") : String(localized: "Play Mac Audio")
     }
 
     private func audioAction() {
         switch client.audioState {
         case .needsResume, .interrupted: client.resumeRemoteAudio()
-        case .unavailable, .standard, .needsMatchClient, .locked:
-            beginModal()
-            showDiagnostics = true
+        case .unavailable, .standard, .locked: break
         default:
             var preferences = client.preferences
             preferences.playRemoteAudio.toggle()
-            if client.apply(preferences) { persistPreferences() }
+            guard client.apply(preferences) else {
+                showNotice(String(localized: "Wait for your Mac to reconnect before applying these settings."))
+                return
+            }
+            persistPreferences()
         }
+        switch client.audioState {
+        case .off: showNotice(String(localized: "Mac audio muted"))
+        case .waitingForVideo, .waitingForAudio, .playing: showNotice(String(localized: "Mac audio on"))
+        default: showNotice(client.audioState.title)
+        }
+    }
+
+    private func showNotice(_ message: String) {
+        notice = Notice(message: message)
+        AccessibilityNotification.Announcement(message).post()
     }
 
     private func persistPreferences() {
@@ -517,6 +585,7 @@ struct RemoteDesktopScreen: View {
         NavigationStack {
             List {
                 Button(String(localized: "Shortcuts"), systemImage: "keyboard") {
+                    unlockVisible = false
                     showShortcuts.toggle()
                     showMore = false
                 }
@@ -554,7 +623,7 @@ struct RemoteDesktopScreen: View {
 
     private func attachClipboardKeyboard() {
         let keyboard = self.keyboard
-        client.clipboard.paste = { [weak keyboard] in keyboard?.verifiedPaste() }
+        client.clipboard.paste = { [weak keyboard] in keyboard?.verifiedPaste() ?? false }
     }
 
     private func refreshPasswordAvailability() {
@@ -696,6 +765,7 @@ struct RemoteDesktopScreen: View {
     }
 
     private func cancelSensitiveInput(preservingAuthentication: Bool = false) {
+        notice = nil
         if !preservingAuthentication || unlockPhase != .authenticating { cancelFill() }
         keyboardVisible = false
         pendingPassword = nil
@@ -724,6 +794,7 @@ struct RemoteDesktopScreen: View {
     }
 
     private func beginModal() {
+        notice = nil
         cancelFill()
         cancelInput()
         keyboardVisible = false

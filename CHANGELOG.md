@@ -2,14 +2,14 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
-## 1.3 · Build 8
+## 1.3 · Build 9
 
-- Play or mute Mac system audio from the toolbar in High Performance with Match Window. Volume follows the device output and playback pauses if a headset disconnects.
+- Play or mute Mac system audio in High Performance with either Match Window or Use Mac Display Size. Volume follows the device output and playback pauses if a headset disconnects.
 - Automatically choose a video bitrate profile from the selected route and network cost, or select Full or Data Saver.
 - Probe local and Tailscale routes before authentication and reconnect from the desktop after a drop.
-- Transfer text and a still image using the system Paste control. Allow optional foreground receiving from a compatible Mac.
-- Confirm saved password entry with Face ID, Touch ID, or device passcode when the lock screen can be identified.
-- Use a hardware keyboard immediately on the desktop. The onscreen keyboard adds modifier locking and five scrollable shortcut groups.
+- Transfer text and a still image using the system Paste control. Manual transfers and audio changes show brief status messages. Automatic foreground clipboard updates stay silent.
+- Confirm saved password entry with Face ID, Touch ID, or device passcode when the lock screen can be identified, even when a single user’s display name differs from their login name.
+- Use a hardware keyboard immediately on the desktop. Use the shortcut bar with or without the onscreen keyboard. Closing the bar releases locked modifiers.
 
 ## 1.2
 

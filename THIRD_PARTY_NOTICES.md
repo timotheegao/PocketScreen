@@ -23,8 +23,9 @@ SwiftNIO SSL vendors [BoringSSL at revision `817ab07e`](https://github.com/googl
 
 The [vendor directory](Vendor/rootshell-vnc) preserves the upstream license. PocketScreen carries the runtime sources and localization resources, with local changes to the package manifest, display sizing, frame presentation, input retirement, diagnostics, and session handoff. It omits the upstream example app, tests, and diagnostic tools.
 
-PocketScreen 1.3 adds three MIT-licensed local changes to the vendored sources.
+PocketScreen 1.3 includes the following MIT-licensed changes to the vendored sources.
 
-- `AppleRemoteAudioPlayer.swift` gates playback on its audio queue, reports playback phase, and flushes and deactivates on mute or stop.
+- `VNCConfiguration.swift` also permits playback on a single physical display in adaptive mode. Standard and combined physical displays remain excluded.
+- `AppleRemoteAudioPlayer.swift` describes mode 8 as 48 kHz stereo AAC-ELD without SBR, gates playback on its audio queue, reports playback phase and renderer diagnostics, and flushes and deactivates on mute or stop. `AppleRemoteAudioRTP.swift` documents the negotiated profile.
 - `VNCSession.swift` forwards playback permission and state, exposes tagged Apple clipboard replies, and fences callbacks and late transport setup.
 - `TransportSession.swift` closes a canceled transport that finishes connecting before handshake or authentication.

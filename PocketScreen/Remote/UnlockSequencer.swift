@@ -55,8 +55,8 @@ extension UnlockSequencer {
         let region = client.presentation.region
         func check() throws {
             try Task.checkCancellation()
-            guard isActive(), client.isInputReady, client.attemptGeneration == generation,
-                  client.lockSignal.episode == episode, client.lockSignal.state == .locked,
+            guard isActive(), client.isInputReady, client.allowsSavedPasswordEntry,
+                  client.attemptGeneration == generation, client.lockSignal.episode == episode, client.lockSignal.state == .locked,
                   client.presentation.region == region else { throw CancellationError() }
         }
 
@@ -68,21 +68,28 @@ extension UnlockSequencer {
         try await Task.sleep(for: .milliseconds(350))
         try check()
         phase(.checkingField)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        var candidate = await client.inspectUnlockTarget()
-        try check()
+        // Bound the age of each OCR sample independently. Three accurate
+        // 5K scans plus the settling delays can exceed a single 3 s budget.
+        func sample() async throws -> UnlockTarget? {
+            let deadline = ContinuousClock.now + .seconds(3)
+            let target = await client.inspectUnlockTarget()
+            try check()
+            guard ContinuousClock.now < deadline else { throw UnlockTargetError.unconfirmed }
+            return target
+        }
+        var candidate = try await sample()
         if candidate == nil || client.lockSignal.reported != true {
             try await Task.sleep(for: .milliseconds(700))
             try check()
-            let second = await client.inspectUnlockTarget()
-            try check()
+            let second = try await sample()
             if let first = candidate, let second, !first.matches(second) {
                 throw UnlockTargetError.unconfirmed
             }
             if candidate == nil, client.lockSignal.reported != true { throw UnlockTargetError.unconfirmed }
             candidate = second
         }
-        guard let candidate, ContinuousClock.now < deadline else { throw UnlockTargetError.unconfirmed }
+        guard let candidate, candidate.generation == generation, candidate.episode == episode,
+              candidate.region == region else { throw UnlockTargetError.unconfirmed }
         client.pointer(candidate.point, mask: 0)
         client.pointer(candidate.point, mask: 1)
         client.pointer(candidate.point, mask: 0)
@@ -90,14 +97,12 @@ extension UnlockSequencer {
         try check()
         try await Task.sleep(for: .milliseconds(150))
         try check()
-        guard let captured = await client.inspectUnlockTarget(), candidate.matches(captured),
-              ContinuousClock.now < deadline else { throw UnlockTargetError.unconfirmed }
-        try check()
+        guard let captured = try await sample(), candidate.matches(captured) else { throw UnlockTargetError.unconfirmed }
         try await Task.sleep(for: .milliseconds(50))
         try check()
         phase(.entering)
         try await fill(password, on: client, isActive: {
-            isActive() && client.lockSignal.episode == episode && client.lockSignal.state == .locked
+            isActive() && client.allowsSavedPasswordEntry && client.lockSignal.episode == episode && client.lockSignal.state == .locked
                 && client.presentation.region == region
         }, clearModifiers: {})
         try check()

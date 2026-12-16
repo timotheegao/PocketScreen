@@ -57,11 +57,12 @@ struct LockEvidence {
 
     static func inspect(_ frame: DesktopEvidence, username: String, reported: Bool?, visualPrompt: Bool,
                         region: CGRect, generation: UInt64, episode: UInt64) -> UnlockTarget? {
-        guard reported == true || visualPrompt, !frame.hasMenuBar() else { return nil }
+        guard reported == true || visualPrompt, frame.menuBarDetected() == false else { return nil }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US", "zh-Hans", "zh-Hant"]
         request.usesLanguageCorrection = false
+        request.minimumTextHeight = 0.001
         let handler = switch frame {
         case .image(let image): VNImageRequestHandler(cgImage: image)
         case .video(let buffer): VNImageRequestHandler(cvPixelBuffer: buffer)
@@ -77,32 +78,64 @@ struct LockEvidence {
 
     static func target(_ lines: [Line], username: String, reported: Bool?, visualPrompt: Bool,
                        region: CGRect, generation: UInt64, episode: UInt64) -> UnlockTarget? {
+        guard reported == true || visualPrompt, !region.isEmpty, !accountKey(username).isEmpty else { return nil }
         let labels: Set = ["enter password", "password", "输入密码", "輸入密碼"]
-        let fieldZone = CGRect(x: 0.2, y: 0, width: 0.6, height: 0.7)
-        let candidates = lines.filter { line in
-            line.confidence >= 0.8 && fieldZone.contains(CGPoint(x: line.bounds.midX, y: line.bounds.midY))
-                && labels.contains(normalize(line.text))
-        }
-        guard candidates.count == 1, let field = candidates.first, !region.isEmpty,
-              reported == true || visualPrompt else { return nil }
-        let neighborhood = lines.filter {
-            $0.confidence >= 0.8 && abs($0.bounds.midX - field.bounds.midX) < 0.13
-                && $0.bounds.midY > field.bounds.midY && $0.bounds.midY < field.bounds.midY + 0.20
-        }
-        let account = normalize(username)
-        guard !account.isEmpty, neighborhood.contains(where: { normalize($0.text) == account }) else { return nil }
+        let readable = lines.filter { $0.confidence >= 0.65 && !$0.bounds.isEmpty }
+        let candidates = readable.filter { labels.contains(normalize($0.text)) }
+        guard candidates.count == 1, let field = candidates.first, field.confidence >= 0.8,
+              (0.2 ... 0.8).contains(field.bounds.midX), (0 ... 0.7).contains(field.bounds.midY) else { return nil }
+
+        // A visual prompt alone can be triggered by an ordinary web form. Check the
+        // whole picture, including fields and other accounts outside the center.
+        let text = readable.map { normalize($0.text) }
+        let conflicts = ["switch user", "other user", "guest user", "切换用户", "切換使用者", "其他用户", "其他使用者",
+                         "访客用户", "訪客使用者", "://", "www.", "sign in", "log in", "sign up", "forgot password",
+                         "email", "username", "remember me", "登录", "登入", "注册", "邮箱", "用户名", "忘记密码"]
+        guard !text.contains(where: { line in
+            !accountKey(line).contains("touchid") && conflicts.contains(where: line.contains)
+        }) else { return nil }
+
         let systemActions: Set = ["restart", "shut down", "sleep", "cancel", "重新启动", "关机", "睡眠", "取消",
                                   "重新啟動", "關機"]
-        if reported != true {
-            let actions = Set(lines.map { normalize($0.text) }).intersection(systemActions)
-            let touchID = neighborhood.contains { normalize($0.text).contains("touch id") }
-            guard actions.count >= 2 || touchID else { return nil }
+        let actions = Set(readable.filter { $0.bounds.midY < 0.18 && $0.confidence >= 0.8 }
+            .map { normalize($0.text) }).intersection(systemActions)
+        let nearby = readable.filter {
+            abs($0.bounds.midX - field.bounds.midX) <= 0.15 && abs($0.bounds.midY - field.bounds.midY) < 0.2
         }
+        let touchID = nearby.contains { $0.confidence >= 0.8 && accountKey($0.text).contains("touchid") }
+        let captions = readable.filter {
+            $0.bounds.midY > field.bounds.maxY && $0.bounds.midY < field.bounds.midY + 0.20
+                && !accountKey($0.text).contains("touchid") && !systemActions.contains(normalize($0.text))
+        }
+        // A row of labels beneath different avatars is ambiguous even if one
+        // label matches the saved account. Never select between users.
+        for label in captions {
+            if captions.contains(where: {
+                abs($0.bounds.midY - label.bounds.midY) < 0.035 && abs($0.bounds.midX - label.bounds.midX) > 0.10
+            }) { return nil }
+        }
+        let centered = captions.filter { abs($0.bounds.midX - field.bounds.midX) < 0.13 && $0.confidence >= 0.8 }
+        let matchesAccount = centered.contains { accountKey($0.text) == accountKey(username) }
+        if reported != true {
+            // UnlockSequencer requires two stable samples before clicking on
+            // visual-only locks, then a fresh sample after the click.
+            let isolatedAccount = centered.count == 1 && abs(field.bounds.midX - 0.5) < 0.10
+                && (matchesAccount || field.bounds.midY < 0.18)
+                && readable.filter { $0.bounds.midY < 0.7 }.count == 2
+            guard touchID || actions.count >= 2 || isolatedAccount else { return nil }
+        }
+        // Vision normalizes the already selected display, with a bottom-left
+        // origin. Only CanvasPresentation.coordinates adds the RFB origin.
         return UnlockTarget(generation: generation, episode: episode, region: region,
                             point: CGPoint(x: field.bounds.midX * region.width, y: (1 - field.bounds.midY) * region.height))
     }
 
+    private static func accountKey(_ text: String) -> String {
+        normalize(text).filter { $0.isLetter || $0.isNumber }
+    }
+
     private static func normalize(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        text.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

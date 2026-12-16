@@ -4,6 +4,47 @@ import UIKit
 
 @MainActor
 struct RemoteKeyboardTests {
+    @Test func hardwareResponderSurvivesCanvasGesturesAndRestoresAfterRestart() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = try #require(scene.keyWindow)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        let host = RemoteResponderHost(keyboard: RemoteKeyboard(client: client))
+        window.addSubview(canvas)
+        window.addSubview(host)
+        defer {
+            host.detach()
+            canvas.detach()
+            host.removeFromSuperview()
+            canvas.removeFromSuperview()
+        }
+        canvas.frame = window.bounds
+        canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0, allowsInput: true,
+                         generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+        host.reconcileFocus(.hardware, generation: client.attemptGeneration, epoch: 0)
+        try #require(host.hardware.isFirstResponder)
+        let center = canvas.center
+        let delta = CGPoint(x: 0, y: 20)
+        let actions: [TouchMotion.Action] = [
+            .click(center, 1), .dragBegan(center), .dragEnded,
+            .scrollBegan(at: center, delta: delta, timestamp: 0),
+            .scrollChanged(delta, timestamp: 0.02), .scrollEnded(.zero, timestamp: 0.04),
+            .viewport(from: center, to: center, multiplier: 1.5)
+        ]
+        for action in actions {
+            canvas.finishTouch([action])
+            #expect(host.hardware.isFirstResponder)
+        }
+        #expect(client.eventLog.contains("scroll:"))
+        host.reconcileFocus(.none, generation: client.attemptGeneration, epoch: 1)
+        #expect(!host.hardware.isFirstResponder)
+        client.attemptGeneration += 1
+        host.reconcileFocus(.hardware, generation: client.attemptGeneration, epoch: 2)
+        #expect(host.hardware.isFirstResponder)
+    }
+
     @Test func retainsLockedOwnerAfterChordWhileHardwareSharesIt() async {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let start = ContinuousClock.now

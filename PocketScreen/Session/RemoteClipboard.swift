@@ -123,7 +123,7 @@ final class RemoteClipboard {
         let request: Request
     }
 
-    @ObservationIgnored var paste: () -> Void = {}
+    @ObservationIgnored var paste: () -> Bool = { false }
     private let writer: any LocalClipboardWriting
     @ObservationIgnored private var port = Port()
     @ObservationIgnored private var operation: Operation?
@@ -141,7 +141,16 @@ final class RemoteClipboard {
     private(set) var canPaste = false
     private(set) var canGet = false
     private(set) var automaticAvailable = false
-    private(set) var status: String?
+    struct Feedback: Equatable {
+        let id = UUID()
+        let message: String
+    }
+
+    private(set) var feedback: Feedback?
+
+    private func notify(_ message: String) {
+        feedback = Feedback(message: message)
+    }
 
     init(writer: any LocalClipboardWriting = SystemClipboardWriter()) { self.writer = writer }
 
@@ -210,14 +219,18 @@ final class RemoteClipboard {
             }
             notification = nil
             port.send(content)
-            if intent == .pasteToMac, port.nativeApple, let id = port.tagged() {
+            if intent == .pasteToMac {
+                guard port.nativeApple, let id = port.tagged() else {
+                    notify(String(localized: "Couldn’t confirm the transfer. Check the Mac clipboard before pasting."))
+                    return
+                }
                 begin(.paste(id, content))
             } else {
-                status = String(localized: "Queued for Your Mac")
+                notify(String(localized: "Sent to Mac"))
                 if subscribed { baselineID = port.tagged() }
             }
         } catch {
-            status = (error as? ClipboardTransferError)?.title ?? ClipboardTransferError.unreadable.title
+            notify((error as? ClipboardTransferError)?.title ?? ClipboardTransferError.unreadable.title)
         }
     }
 
@@ -225,13 +238,15 @@ final class RemoteClipboard {
         guard canGet else { return }
         cancelProviderLoad()
         cancelPending()
-        if port.nativeApple, let id = port.tagged() {
+        notification = nil
+        if port.nativeApple {
+            guard let id = port.tagged() else { failRequest(); return }
             begin(.fetch(id))
         } else if port.canRequest, !extendedTimedOut {
             begin(.fetch(nil))
             port.request()
         } else if let cached {
-            receive(cached, version: writer.changeCount)
+            write(cached, version: writer.changeCount)
         }
     }
 
@@ -239,13 +254,15 @@ final class RemoteClipboard {
         guard port.ready, !port.nativeApple else { return }
         let expected = operation?.id
         normalize(content) { controller, value in
-            guard let value else { return }
-            controller.cached = value
-            controller.reconcile()
+            if let value {
+                controller.cached = value
+                controller.reconcile()
+            }
             if case .fetch(nil)? = controller.operation?.request, controller.operation?.id == expected,
                let start = controller.operation?.version {
                 controller.cancelPending()
-                controller.write(value, version: start)
+                if let value { controller.write(value, version: start) }
+                else { controller.report(.invalid) }
             }
         }
     }
@@ -285,10 +302,9 @@ final class RemoteClipboard {
                         baselineID = port.tagged()
                     }
                     if Self.matches(content, original), writer.changeCount == operation.version {
-                        paste()
-                        status = String(localized: "Queued for Your Mac")
+                        notify(paste() ? String(localized: "Paste sent to Mac") : String(localized: "Release the other keys first."))
                     } else {
-                        status = String(localized: "Couldn’t confirm the transfer. Check the Mac clipboard before pasting.")
+                        notify(String(localized: "Couldn’t confirm the transfer. Check the Mac clipboard before pasting."))
                     }
                 case .fetch:
                     guard let content else { failRequest(); return }
@@ -296,7 +312,7 @@ final class RemoteClipboard {
                         guard controller.operation?.id == operation.id else { return }
                         controller.cancelPending()
                         if let value { controller.write(value, version: operation.version) }
-                        else { controller.status = ClipboardTransferError.invalid.title }
+                        else { controller.report(.invalid) }
                     }
                 }
             } else if let notice = notification, notice.id == id, let content {
@@ -307,7 +323,7 @@ final class RemoteClipboard {
                     let digest = Self.digest(value)
                     guard digest != controller.baseline else { return }
                     controller.baseline = digest
-                    controller.write(value, version: notice.version)
+                    controller.write(value, version: notice.version, automatic: true)
                 }
             }
         }
@@ -324,7 +340,7 @@ final class RemoteClipboard {
         baselineReady = false
         notification = nil
         cached = nil
-        status = nil
+        feedback = nil
         extendedTimedOut = false
         port = Port()
         reconcile()
@@ -338,12 +354,12 @@ final class RemoteClipboard {
         }
     }
 
-    func report(_ error: ClipboardTransferError) { status = error.title }
+    func report(_ error: ClipboardTransferError) { notify(error.title) }
 
     private func begin(_ request: Request) {
         let operation = Operation(version: writer.changeCount, request: request)
         self.operation = operation
-        status = String(localized: "Waiting for the Mac clipboard…")
+        notify(String(localized: "Waiting for the Mac clipboard…"))
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
             guard let self, self.operation?.id == operation.id else { return }
@@ -368,17 +384,11 @@ final class RemoteClipboard {
 
     private func failRequest() {
         if case .paste? = operation?.request {
-            status = String(localized: "Couldn’t confirm the transfer. Check the Mac clipboard before pasting.")
+            notify(String(localized: "Couldn’t confirm the transfer. Check the Mac clipboard before pasting."))
         } else {
-            status = String(localized: "The Mac clipboard didn’t respond. Try again.")
+            notify(String(localized: "The Mac clipboard didn’t respond. Try again."))
         }
         cancelPending()
-    }
-
-    private func receive(_ content: VNCClipboardContent, version: Int) {
-        normalize(content) { controller, value in
-            if let value { controller.write(value, version: version) }
-        }
     }
 
     private func normalize(_ content: VNCClipboardContent,
@@ -391,16 +401,16 @@ final class RemoteClipboard {
         }
     }
 
-    private func write(_ content: VNCClipboardContent, version: Int) {
+    private func write(_ content: VNCClipboardContent, version: Int, automatic: Bool = false) {
         guard writer.changeCount == version else {
-            status = String(localized: "This device’s clipboard changed. Get the Mac clipboard again.")
+            if !automatic { notify(String(localized: "This device’s clipboard changed. Get the Mac clipboard again.")) }
             return
         }
         do {
             try writer.write(content)
-            status = String(localized: "Copied to This Device")
+            if !automatic { notify(String(localized: "Mac clipboard copied")) }
         } catch {
-            status = ClipboardTransferError.unreadable.title
+            if !automatic { report(.unreadable) }
         }
     }
 

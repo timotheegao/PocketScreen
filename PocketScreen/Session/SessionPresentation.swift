@@ -85,7 +85,7 @@ enum DesktopEvidence: @unchecked Sendable {
         switch frame {
         case .image(let image): self = .image(image)
         case .surfaces(let surfaces):
-            guard let first = surfaces.first else { return nil }
+            guard surfaces.count == 1, let first = surfaces.first else { return nil }
             self = .video(first.pixelBuffer)
         case nil: return nil
         }
@@ -117,7 +117,10 @@ enum DesktopEvidence: @unchecked Sendable {
         }
     }
 
-    func hasMenuBar() -> Bool {
+    func hasMenuBar() -> Bool { menuBarDetected() == true }
+
+    // A failed Vision request is not evidence that the menu bar is absent.
+    func menuBarDetected() -> Bool? {
         let handler = switch self {
         case .image(let image): VNImageRequestHandler(cgImage: image)
         case .video(let buffer): VNImageRequestHandler(cvPixelBuffer: buffer)
@@ -128,7 +131,7 @@ enum DesktopEvidence: @unchecked Sendable {
         request.usesLanguageCorrection = false
         let strip = CGRect(x: 0, y: 0.93, width: 0.85, height: 0.07)
         request.regionOfInterest = strip
-        guard (try? handler.perform([request])) != nil else { return false }
+        guard (try? handler.perform([request])) != nil else { return nil }
         let text = (request.results ?? []).compactMap { observation in
             // Recognition boxes are normalized to the region of interest.
             let imageY = strip.minY + observation.boundingBox.midY * strip.height

@@ -314,7 +314,7 @@ public struct VNCConfiguration: Sendable {
     /// Whether the selected connection and sizing modes can carry remote
     /// system audio.
     var supportsRemoteAudio: Bool {
-        videoQualityMode == .adaptive && displaySizingMode == .matchClient
+        videoQualityMode == .adaptive && (displaySizingMode == .matchClient || displayMode == .oneDisplay)
     }
 
     /// Whether this session should create a remote-audio playback sink.

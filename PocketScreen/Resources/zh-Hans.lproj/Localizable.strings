@@ -244,7 +244,6 @@
 "Waiting for Video" = "正在等待画面";
 "Waiting for Mac Audio" = "已开启，正在等待 Mac 音频";
 "Audio is unavailable in Standard mode." = "标准模式下无法播放 Mac 音频。";
-"Choose Match Window to play Mac audio." = "选择匹配窗口尺寸即可播放 Mac 音频。";
 "Audio can resume when your Mac is unlocked." = "解锁 Mac 后可恢复播放。";
 "Audio Interrupted" = "播放已中断";
 "Tap to resume audio." = "点按以恢复播放。";
@@ -276,8 +275,6 @@
 "Automatically Receive Mac Clipboard" = "自动接收 Mac 剪贴板";
 "New items copied on your Mac replace this device’s clipboard while you’re viewing the desktop. Items on this device are sent only when you tap Paste." = "查看桌面时，Mac 上新复制的内容会替换本机剪贴板。只有点按粘贴才会发送本机内容。";
 "Manual Clipboard Only" = "仅支持手动传输";
-"Queued for Your Mac" = "已排队发送到 Mac";
-"Copied to This Device" = "已复制到本机";
 "Waiting for the Mac clipboard…" = "正在等待 Mac 剪贴板…";
 "Couldn’t confirm the transfer. Check the Mac clipboard before pasting." = "无法确认传输结果，请先检查 Mac 剪贴板再粘贴。";
 "The Mac clipboard didn’t respond. Try again." = "Mac 剪贴板未响应，请重试。";
@@ -337,3 +334,9 @@
 "Direct Connection" = "局域网直连";
 "Simulate Disconnect" = "模拟断开连接";
 "Prepare Clipboard Fixture" = "准备剪贴板测试内容";
+"Mac audio on" = "Mac 音频已开启";
+"Mac audio muted" = "Mac 音频已静音";
+"Hide Shortcuts" = "收起快捷栏";
+"Sent to Mac" = "已发送到 Mac";
+"Paste sent to Mac" = "已向 Mac 发送粘贴指令";
+"Mac clipboard copied" = "已复制 Mac 剪贴板";

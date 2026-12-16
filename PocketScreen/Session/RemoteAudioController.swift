@@ -3,7 +3,7 @@ import rootshellVNC
 
 enum RemoteAudioState: Equatable {
     case off, waitingForVideo, waitingForAudio, playing
-    case standard, needsMatchClient, locked, interrupted, needsResume, unavailable
+    case standard, locked, interrupted, needsResume, unavailable
 
     var title: String {
         switch self {
@@ -12,7 +12,6 @@ enum RemoteAudioState: Equatable {
         case .waitingForAudio: String(localized: "Waiting for Mac Audio")
         case .playing: String(localized: "Playing")
         case .standard: String(localized: "Audio is unavailable in Standard mode.")
-        case .needsMatchClient: String(localized: "Choose Match Window to play Mac audio.")
         case .locked: String(localized: "Audio can resume when your Mac is unlocked.")
         case .interrupted: String(localized: "Audio Interrupted")
         case .needsResume: String(localized: "Tap to resume audio.")
@@ -134,12 +133,11 @@ final class RemoteAudioController {
             if !needsRebuild { needsResume = false }
         }
         allowed = preferences.playRemoteAudio && attached && active && video && !standard && !locked
-            && preferences.displaySizingMode == .matchClient && !interrupted && !needsResume
+            && !interrupted && !needsResume
         setAllowed(allowed)
         if !preferences.playRemoteAudio { return .off }
         if locked { return .locked }
         if standard { return .standard }
-        if preferences.displaySizingMode == .physical { return .needsMatchClient }
         if needsResume { return .needsResume }
         if interrupted { return .interrupted }
         if !allowed { return .waitingForVideo }

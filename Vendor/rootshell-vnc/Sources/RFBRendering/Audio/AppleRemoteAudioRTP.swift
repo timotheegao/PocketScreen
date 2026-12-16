@@ -35,7 +35,7 @@ public enum AppleRemoteAudioPacketization: Sendable, Equatable {
     case rfc3640
 }
 
-/// One depacketized AAC-ELD/SBR RTP packet from Apple's system-audio stream.
+/// One depacketized AAC-ELD RTP packet from Apple's system-audio stream.
 public struct AppleRemoteAudioRTPPacket: Sendable, Equatable {
     public let sequenceNumber: UInt16
     public let timestamp: UInt32
@@ -60,7 +60,7 @@ public struct AppleRemoteAudioRTPPacket: Sendable, Equatable {
 
 /// Parses the public wire formats negotiated by Apple's Remote Desktop audio
 /// stream. The negotiated profile assigns payload 101 to 48 kHz stereo MPEG-4
-/// AAC-ELD with SBR. The live system-audio encoder applies AAC bundling inside
+/// AAC-ELD without SBR. The live system-audio encoder applies AAC bundling inside
 /// the codec and sends one complete access unit per RTP payload. RFC 3640
 /// external bundling remains available when selected by negotiation.
 public enum AppleRemoteAudioRTPDepacketizer {

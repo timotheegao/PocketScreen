@@ -104,7 +104,9 @@ struct LoopbackRFBIntegrationTests {
     @Test func remoteDisconnectDiscardsFrameAndAdvancesGeneration() async throws {
         let (server, client, profile) = try configuredSession(closeOnReturn: true)
         try await client.connect(to: profile) { "fixture" }
-        try await waitUntil { client.snapshot != nil }
+        // The server first sends a 160 px frame, then resizes to 192 px.
+        // Close only after the frame whose backdrop we assert is presented.
+        try await waitUntil { client.snapshot?.width == 192 && client.framebufferSize.width == 192 }
         let connectedGeneration = client.attemptGeneration
         client.tapKey(0xff0d)
         try await waitUntil { client.attemptGeneration > connectedGeneration }
@@ -150,6 +152,9 @@ struct LoopbackRFBIntegrationTests {
         try await waitUntil { client.framebufferLayer != nil }
         let layer = try #require(client.framebufferLayer)
         let generation = client.attemptGeneration
+        var preferences = client.preferences
+        preferences.playRemoteAudio = true
+        #expect(client.apply(preferences))
         client.pointer(CGPoint(x: 21, y: 30), mask: 1)
         client.key(0xffe1, down: true)
         #expect(client.setModes(performance: .standard, sizing: .physical))
@@ -157,7 +162,11 @@ struct LoopbackRFBIntegrationTests {
         #expect(client.attemptGeneration > generation)
         #expect(client.framebufferLayer === layer)
         #expect(!client.setModes(performance: .autoHighPerformance, sizing: .matchClient))
-        try await waitUntil { client.state == .connected && server.receivedVersions.count == 3 }
+        try await waitUntil {
+            #expect(client.state == .reconnecting(toStandard: true) || client.state == .connected)
+            return client.isInputReady && server.receivedVersions.count == 3
+        }
+        #expect(client.preferences.playRemoteAudio && client.audioState == .standard)
         #expect(reads == 1)
         #expect(server.observedInputs == [.pointer(1, 21, 30), .key(true, 0xffe1),
                                           .pointer(0, 21, 30), .key(false, 0xffe1)])

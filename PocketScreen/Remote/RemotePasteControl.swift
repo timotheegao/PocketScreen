@@ -11,18 +11,27 @@ struct RemotePasteControl: UIViewRepresentable {
         let configuration = UIPasteControl.Configuration()
         configuration.displayMode = .iconOnly
         configuration.baseForegroundColor = .white
-        configuration.baseBackgroundColor = .systemBlue
+        configuration.baseBackgroundColor = UIColor(red: 0.06, green: 0.35, blue: 0.76, alpha: 1)
         let control = UIPasteControl(configuration: configuration)
-        control.target = context.coordinator
         control.accessibilityLabel = intent == .pasteToMac ? String(localized: "Paste to Mac") : String(localized: "Send Only")
         control.accessibilityIdentifier = intent == .pasteToMac ? "clipboard.paste" : "clipboard.send"
         return control
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIPasteControl, context: Context) -> CGSize? {
+        CGSize(width: 48, height: 44)
+    }
+
     func updateUIView(_ control: UIPasteControl, context: Context) {
         let allowed = intent == .pasteToMac ? clipboard.canPaste : clipboard.canSend
         context.coordinator.update(intent: intent, revision: clipboard.revision, allowed: allowed)
-        control.isEnabled = allowed
+        // UIKit checks canPaste when a target is assigned. Publish eligibility
+        // first and let the system track pasteboard changes and supported types.
+        if allowed {
+            if control.target == nil { control.target = context.coordinator }
+        } else {
+            control.target = nil
+        }
     }
 
     static func dismantleUIView(_ control: UIPasteControl, coordinator: Coordinator) {
