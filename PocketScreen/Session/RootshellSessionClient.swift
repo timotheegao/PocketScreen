@@ -676,6 +676,10 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func flushInput() async { await session?.flushPendingInput() }
 
+    func cancelReconnect() {
+        retireSession(terminal: .disconnected, reason: .superseded)
+    }
+
     func disconnect() {
         retireSession(terminal: .disconnected, reason: .user)
         evidence = LockEvidence()

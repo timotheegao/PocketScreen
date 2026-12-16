@@ -289,6 +289,29 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertLessThan(count, 256)
     }
 
+    func testPhysicalKeyCancelsAutomaticUnlockWithoutSendingKeyOrReturn() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-lock-fixture", "reported",
+                               "-auth-fixture", "success", "-long-fill-fixture"]
+        launch(app)
+        let unlock = app.buttons["unlock.primary"]
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        unlock.tap()
+        waitForEvent("down:61 up:61", in: app)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        app.typeKey("x", modifierFlags: [])
+        XCTAssertTrue(unlock.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+        let before = eventLog(app)
+        let count = before.components(separatedBy: "up:61").count - 1
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertLessThan(count, 256)
+        XCTAssertFalse(before.contains("down:78"))
+        XCTAssertFalse(before.contains("ff0d"))
+        let laterInput = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", before),
+                                                   object: app.staticTexts["fixture.events"])
+        XCTAssertEqual(XCTWaiter.wait(for: [laterInput], timeout: 0.5), .timedOut)
+    }
+
     func testBackgroundCancelsUnlockAndForegroundDoesNotResumeIt() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-long-fill-fixture"]
@@ -581,6 +604,11 @@ final class PocketScreenUITests: XCTestCase {
         let lan = app.textFields["editor.lan.host"]
         reveal(lan, in: app)
         enter("studio-home.local\n", into: lan)
+        let bitrate = app.buttons["editor.bitrate"]
+        reveal(bitrate, in: app)
+        bitrate.tap()
+        app.buttons[copy("省流稳定（Constrained）", "Data Saver (Constrained)")].tap()
+        XCTAssertTrue(app.switches["editor.audio"].exists)
         attachScreenshot("After Quick Save Both")
         app.buttons["editor.submit"].tap()
         let status = app.buttons["remote.status"]
@@ -588,6 +616,9 @@ final class PocketScreenUITests: XCTestCase {
         status.tap()
         XCTAssertTrue(app.descendants(matching: .any)["details.route"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(detailValue("route", in: app), copy("局域网直连", "Direct Connection"))
+        let sessionBitrate = app.buttons["details.bitrate"]
+        reveal(sessionBitrate, in: app)
+        XCTAssertEqual(sessionBitrate.value as? String, copy("省流稳定（Constrained）", "Data Saver (Constrained)"))
         app.buttons[copy("完成", "Done")].tap()
         disconnectFromToolbar(app)
 
@@ -664,7 +695,7 @@ final class PocketScreenUITests: XCTestCase {
 
     func testMacAudioToggleAndBitrateSettings() {
         let app = XCUIApplication()
-        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-audio-fixture", "muted"]
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-audio-fixture", "mutedRouteLost"]
         launch(app)
         let audio = app.buttons["remote.audio"]
         XCTAssertTrue(audio.waitForExistence(timeout: 5))

@@ -129,7 +129,10 @@ struct MacEditorView: View {
             } footer: {
                 Text(String(localized: "Save both addresses to use Wi-Fi at home and try Tailscale automatically when you’re away."))
             }
-            if saveQuickMac { routeSection(otherQuickKind) }
+            if saveQuickMac {
+                routeSection(otherQuickKind)
+                pictureOptions
+            }
         }
     }
 

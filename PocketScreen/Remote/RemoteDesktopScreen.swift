@@ -472,7 +472,9 @@ struct RemoteDesktopScreen: View {
     }
 
     private var focus: RemoteFocus {
-        guard canvasInput, fill == nil, !unlockVisible else { return .none }
+        guard canvasInput else { return .none }
+        if fill != nil { return .hardware }
+        guard !unlockVisible else { return .none }
         return keyboardVisible ? .software : .hardware
     }
 
@@ -567,7 +569,7 @@ struct RemoteDesktopScreen: View {
             unlockMessage = String(localized: "Release the other keys first.")
             return
         }
-        cancelInput()
+        preparePasswordFill()
         unlockMessage = nil
         unlockPhase = .authenticating
         let id = UUID()
@@ -648,9 +650,15 @@ struct RemoteDesktopScreen: View {
         } else { error = message }
     }
 
+    private func preparePasswordFill() {
+        keyboardVisible = false
+        showShortcuts = false
+        cancelInput()
+    }
+
     private func beginFill(_ secret: String) {
         guard canvasInput, fill == nil else { return }
-        cancelInput()
+        preparePasswordFill()
         let id = UUID()
         fillID = id
         let generation = client.attemptGeneration

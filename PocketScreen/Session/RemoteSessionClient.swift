@@ -76,6 +76,7 @@ protocol RemoteSessionClient: AnyObject {
     var framebufferLayer: CALayer? { get }
     func layoutFramebuffer(in bounds: CGRect, scale: CGFloat)
     func connect(to profile: MacProfile, password: @escaping @MainActor () throws -> String) async throws
+    func cancelReconnect()
     func disconnect()
     func pointer(_ point: CGPoint, mask: UInt8)
     func scroll(at point: CGPoint, delta: CGPoint, phase: AppleScrollEvent.Phase,

@@ -35,6 +35,32 @@ struct UnlockSequencerTests {
         #expect(client.events == ["down:61", "up:61", "disconnect"])
     }
 
+    @Test func unmappedHardwarePressCancelsUnlockBeforeMoreCharactersOrReturn() async throws {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        client.lockSignal = .init(episode: 1, reported: true, state: .locked)
+        let hardware = HardwareKeyView(keyboard: RemoteKeyboard(client: client))
+        let fill = Task {
+            try await UnlockSequencer(pace: .seconds(1)).unlock("abc", on: client, isActive: { true }) { _ in }
+        }
+        defer { fill.cancel() }
+        var permitCalls = 0
+        hardware.pressInput = {
+            permitCalls += 1
+            fill.cancel()
+            return false
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !client.events.contains("up:61"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(client.events.contains("up:61"))
+        // A synthetic press has no UIKey or remote mapping.
+        hardware.pressesBegan([UIPress(), UIPress()], with: nil)
+        #expect(permitCalls == 1)
+        await #expect(throws: CancellationError.self) { try await fill.value }
+        #expect(client.events.filter { $0.hasPrefix("down:") || $0.hasPrefix("up:") } == ["down:61", "up:61"])
+    }
+
     @Test func generationChangeNeverReplaysRemainingKeys() async throws {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let fill = Task { try await UnlockSequencer(pace: .milliseconds(300)).fill("abc", on: client, clearModifiers: {}) }

@@ -49,8 +49,6 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         if let lock = fixtureArgument("-lock-fixture"), lock != "none" {
             lockSignal = .init(episode: 1, reported: lock == "reported", visualPrompt: lock != "reported", state: .locked)
         }
-        if fixtureArgument("-audio-fixture") == "routeLost" { audio.receive(.routeLost) }
-        if fixtureArgument("-audio-fixture") == "interrupted" { audio.receive(.interruption) }
         if drawDesktop { display.contents = Self.desktopImage(workspace: framebufferSize) }
         display.contentsGravity = .resize
         feedback.path = UIBezierPath(ovalIn: CGRect(x: -9, y: -9, width: 18, height: 18)).cgPath
@@ -72,6 +70,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     }
     private let audio = RemoteAudioController()
     var audioState = RemoteAudioState.off
+    @ObservationIgnored private var sentAudioFixtureEvent = false
     let clipboard = RemoteClipboard()
     var lockSignal = LockSignal()
     var termination: SessionTermination?
@@ -140,11 +139,24 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     }
 
     private func reconcile() {
-        let phase: VNCSession.RemoteAudioPhase =
-            fixtureArgument("-audio-fixture") == "unavailable" ? .unavailable : .running
-        audioState = audio.reconcile(preferences, attached: attached, active: canvasActive,
-                                     video: path == .video && isInputReady, standard: path == .standard,
-                                     locked: lockSignal.isLocked, phase: phase) { _ in }
+        let audioFixture = fixtureArgument("-audio-fixture")
+        let phase: VNCSession.RemoteAudioPhase = audioFixture == "unavailable" ? .unavailable : .running
+        func audioStatus() -> RemoteAudioState {
+            audio.reconcile(preferences, attached: attached, active: canvasActive,
+                            video: path == .video && isInputReady, standard: path == .standard,
+                            locked: lockSignal.isLocked, phase: phase) { _ in }
+        }
+        var status = audioStatus()
+        if attached && !sentAudioFixtureEvent {
+            sentAudioFixtureEvent = true
+            switch audioFixture {
+            case "routeLost", "mutedRouteLost": audio.receive(.routeLost)
+            case "interrupted": audio.receive(.interruption)
+            default: break
+            }
+            status = audioStatus()
+        }
+        audioState = status
         let ready = attached && canvasActive && context.isKeyWindow && !context.hasBlockingPresentation
             && !context.isSensitive && isInputReady && !lockSignal.isLocked
         guard ready else { clipboard.invalidate(); return }
@@ -211,12 +223,16 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         reconcile()
     }
 
-    func disconnect() {
+    func cancelReconnect() { disconnect(reason: .superseded) }
+
+    func disconnect() { disconnect(reason: .user) }
+
+    private func disconnect(reason: SessionTermination) {
         modeChange?.cancel()
         modeChange = nil
         attemptGeneration += 1
         state = .disconnected
-        termination = .user
+        termination = reason
         reconcile()
         record("disconnect")
     }

@@ -246,6 +246,43 @@ struct LoopbackRFBIntegrationTests {
         }
     }
 
+    @Test func backgroundCancelsRetryAndPreservesBackdropAndViewportForNextConnection() async throws {
+        let banner = [ProtocolVersion.v3_8.wireBytes()]
+        let (server, client, profile) = try configuredSession(closeOnReturn: true, replacements: [
+            .init(fragments: banner, holdOffer: true),
+            .init(fragments: banner),
+            .init(fragments: banner, servesDesktop: true, extendedDesktop: true)
+        ])
+        let run = RemoteSessionRun(request: profile, client: client, temporary: "fixture", usesSavedPassword: false,
+                                   isSaved: { _ in false }, savedPassword: { _ in nil }, commit: { _, _ in false })
+        defer { run.close() }
+        run.pageAttached = true
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let viewport = CGSize(width: 700, height: 390)
+        let target = try #require(MatchClientViewport.target(for: viewport))
+        client.updateViewport(viewport, scene: nil)
+        client.tapKey(0xff0d)
+        try await waitUntil { client.disconnectedBackdrop != nil }
+        let backdrop = try #require(client.disconnectedBackdrop)
+        run.sessionDidChange()
+        run.retry(.user)
+        try await waitUntil { server.receivedVersions.count == 3 }
+        client.setCanvasActive(false)
+        run.setScene(.background)
+        #expect(run.phase == .disconnected)
+        #expect(client.termination == .superseded)
+        #expect(client.disconnectedBackdrop === backdrop)
+        client.setCanvasActive(true)
+        run.setScene(.active)
+        run.retry(.user)
+        try await waitUntil { run.phase == .live && client.framebufferSize.width == 192 }
+        client.confirmVisibleDesktop()
+        let resize = LoopbackRFBServer.Input.resize(target.pixelWidth, target.pixelHeight)
+        try await waitUntil { server.observedInputs.contains(resize) }
+        #expect(client.disconnectedBackdrop == nil)
+    }
+
     @Test func rapidWindowResizesSendOnlySettledSizeOnCurrentConnection() async throws {
         let (server, client, profile) = try configuredSession(extendedDesktop: true)
         defer { client.disconnect() }

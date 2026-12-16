@@ -72,7 +72,7 @@ final class RemoteSessionRun: Identifiable {
             clearOpportunity()
             if phase == .background, self.phase == .dialing {
                 cancelAttempt()
-                client.disconnect()
+                client.cancelReconnect()
                 self.phase = .disconnected
             }
             return

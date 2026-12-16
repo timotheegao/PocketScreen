@@ -67,6 +67,60 @@ struct RemoteAudioTests {
         preferences.playRemoteAudio = false
         #expect(step(expected: false) == .off)
     }
+    @Test func outputLossWhileMutedOrWaitingDoesNotBlockFirstPlay() {
+        let controller = RemoteAudioController()
+        var preferences = SessionPreferences()
+        func state(video: Bool = true) -> RemoteAudioState {
+            controller.reconcile(preferences, attached: true, active: true, video: video,
+                                 standard: false, locked: false, phase: .running) { _ in }
+        }
+        #expect(state() == .off)
+        controller.receive(.routeLost)
+        controller.receive(.interruption)
+        controller.receive(.recommendation(false))
+        preferences.playRemoteAudio = true
+        #expect(state(video: false) == .waitingForVideo)
+        controller.receive(.routeLost)
+        controller.receive(.interruption)
+        #expect(state(video: false) == .interrupted)
+        controller.receive(.recommendation(false))
+        #expect(state() == .playing)
+    }
+
+    @Test func togglingPlaybackClearsOrdinaryResumeButRetainsRequiredRebuild() {
+        let controller = RemoteAudioController()
+        var preferences = SessionPreferences()
+        preferences.playRemoteAudio = true
+        func state() -> RemoteAudioState {
+            controller.reconcile(preferences, attached: true, active: true, video: true,
+                                 standard: false, locked: false, phase: .running) { _ in }
+        }
+        #expect(state() == .playing)
+        controller.receive(.interruption)
+        #expect(state() == .interrupted)
+        controller.receive(.routeLost)
+        controller.receive(.recommendation(true))
+        #expect(state() == .needsResume)
+        preferences.playRemoteAudio = false
+        #expect(state() == .off)
+        preferences.playRemoteAudio = true
+        #expect(state() == .playing)
+        controller.receive(.interruption)
+        #expect(state() == .interrupted)
+        preferences.playRemoteAudio = false
+        #expect(state() == .off)
+        preferences.playRemoteAudio = true
+        #expect(state() == .interrupted)
+        controller.receive(.recommendation(false))
+        #expect(state() == .playing)
+        controller.receive(.mediaReset)
+        preferences.playRemoteAudio = false
+        #expect(state() == .off)
+        preferences.playRemoteAudio = true
+        #expect(state() == .needsResume)
+        #expect(controller.needsRebuild)
+    }
+
 }
 
 

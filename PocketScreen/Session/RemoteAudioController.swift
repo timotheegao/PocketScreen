@@ -106,10 +106,10 @@ final class RemoteAudioController {
         case .recommendation(let recommended):
             guard interrupted else { return }
             interrupted = false
-            if !recommended || !mayResume { needsResume = true }
+            if mayResume && !recommended { needsResume = true }
             mayResume = false
         case .routeLost:
-            needsResume = true
+            if allowed || (interrupted && mayResume) { needsResume = true }
         case .mediaReset:
             needsResume = true
             needsRebuild = true
@@ -129,7 +129,10 @@ final class RemoteAudioController {
         standard: Bool, locked: Bool, phase: VNCSession.RemoteAudioPhase,
         setAllowed: (Bool) -> Void
     ) -> RemoteAudioState {
-        if !preferences.playRemoteAudio { mayResume = false }
+        if !preferences.playRemoteAudio {
+            mayResume = false
+            if !needsRebuild { needsResume = false }
+        }
         allowed = preferences.playRemoteAudio && attached && active && video && !standard && !locked
             && preferences.displaySizingMode == .matchClient && !interrupted && !needsResume
         setAllowed(allowed)

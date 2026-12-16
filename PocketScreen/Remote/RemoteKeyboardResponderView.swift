@@ -146,6 +146,8 @@ private final class PhysicalPresses {
     init(_ keyboard: RemoteKeyboard) { self.keyboard = keyboard }
 
     func began(_ presses: Set<UIPress>, acceptsText: Bool, permit: () -> Bool) -> Set<UIPress> {
+        // A rejected batch may cancel a sensitive operation. Keep the whole batch local.
+        guard !presses.isEmpty, permit() else { return [] }
         var remaining = presses
         let translated = presses.compactMap { press -> (UIPress, UIKey, UInt32)? in
             guard let key = press.key else { return nil }
@@ -162,7 +164,7 @@ private final class PhysicalPresses {
         for (press, key, symbol) in translated {
             remaining.remove(press)
             let usage = UInt32(key.keyCode.rawValue)
-            guard !captured.contains(usage), permit() else { continue }
+            guard !captured.contains(usage) else { continue }
             captured.append(usage)
             if symbol == 0 { keyboard.commit(key.characters) }
             else { keyboard.hardwareDown(usage: usage, symbol: symbol, flags: key.modifierFlags) }
