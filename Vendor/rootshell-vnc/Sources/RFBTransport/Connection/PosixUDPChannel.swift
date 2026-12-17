@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import OSLog
 import RFBProtocol
 
 /// Amortized-O(1) FIFO used between the socket read source and the transport
@@ -111,6 +112,34 @@ enum PosixUDPAddressFamily: Sendable, Equatable {
     }
 }
 
+/// Numeric endpoints only. A forwarder's source port can be ephemeral, but
+/// a direct sender must match the resolved peer including port and IPv6 scope.
+private enum DatagramPeer: Equatable, Sendable {
+    case ipv4(UInt32, UInt16)
+    case ipv6(UInt128, UInt16, UInt32)
+
+    init?(_ address: sockaddr_storage) {
+        switch Int32(address.ss_family) {
+        case AF_INET where address.ss_len == MemoryLayout<sockaddr_in>.size:
+            let v4 = withUnsafeBytes(of: address) { $0.loadUnaligned(as: sockaddr_in.self) }
+            self = .ipv4(UInt32(bigEndian: v4.sin_addr.s_addr), v4.sin_port)
+        case AF_INET6 where address.ss_len == MemoryLayout<sockaddr_in6>.size:
+            let v6 = withUnsafeBytes(of: address) { $0.loadUnaligned(as: sockaddr_in6.self) }
+            let ip = withUnsafeBytes(of: v6.sin6_addr) { $0.loadUnaligned(as: UInt128.self) }
+            self = .ipv6(UInt128(bigEndian: ip), v6.sin6_port, v6.sin6_scope_id)
+        default:
+            return nil
+        }
+    }
+
+    var isLoopback: Bool {
+        switch self {
+        case .ipv4(let ip, _): ip == INADDR_LOOPBACK
+        case .ipv6(let ip, _, _): ip == 1 || ip == 0xffff_7f00_0001 // native or IPv4-mapped loopback
+        }
+    }
+}
+
 /// A UDP channel backed directly by a POSIX socket.
 ///
 /// The media transport requires a symmetric-port UDP socket configured as
@@ -121,7 +150,8 @@ enum PosixUDPAddressFamily: Sendable, Equatable {
 /// setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, 1)
 /// setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, 1)
 /// bind(fd, wildcard : port)
-/// connect(fd, serverIP : port)     // symmetric RTP: same port both ends
+/// connect(fd, serverIP : port)     // except when accepting forwarded media
+///                                 // via recvfrom + fixed-destination sendto
 /// ```
 ///
 /// The socket's address family is chosen from the resolved remote.
@@ -139,6 +169,12 @@ enum PosixUDPAddressFamily: Sendable, Equatable {
 /// those transport requirements.
 public actor PosixUDPChannel {
 
+    #if DEBUG
+    // Keep the fixture's TCP server private to loopback while exercising
+    // real UDP routing to a different local interface on the simulator.
+    @TaskLocal static var mediaPeerForTesting: String?
+    #endif
+
     // MARK: - Properties
 
     private let requestedLocalPort: UInt16?
@@ -146,6 +182,8 @@ public actor PosixUDPChannel {
     private let remotePort: UInt16?
     private let remoteAddressFamily: PosixUDPAddressFamily?
     private let enableReusePort: Bool
+    private let allowLoopbackForwarding: Bool
+    private var sendDestination: sockaddr_storage?
     /// Set for a host-supplied connected socket; `start()` skips resolve,
     /// bind and connect.
     private let adoptedLabel: String?
@@ -170,6 +208,7 @@ public actor PosixUDPChannel {
     }
 
     private let stateLock = NSLock()
+    /// A stalled consumer degrades like a kernel buffer overflow, oldest dropped.
     private nonisolated(unsafe) var pendingDatagrams = BoundedDatagramFIFO(
         capacity: 8192)
     private nonisolated(unsafe) var receiveWaiters: [ReceiveWaiter] = []
@@ -178,10 +217,8 @@ public actor PosixUDPChannel {
     private nonisolated(unsafe) var publishedSinceBacklogLog = 0
     private nonisolated(unsafe) var droppedSinceBacklogLog = 0
     private nonisolated(unsafe) var lockedClosed = false
-    private nonisolated(unsafe) var lockedReceivedDatagram = false
+    private nonisolated(unsafe) var ingress = (peer: UInt64(0), loopback: UInt64(0))
     private var lastSendNanos: UInt64?
-    /// Soft cap so a stalled consumer degrades like a kernel buffer overflow
-    /// (bounded memory, oldest dropped) instead of growing without bound.
     private var closed = false
 
     // MARK: - Init
@@ -206,6 +243,7 @@ public actor PosixUDPChannel {
         self.remoteHost = remoteHost
         self.remotePort = remotePort
         self.remoteAddressFamily = nil
+        self.allowLoopbackForwarding = false
         self.enableReusePort = enableReusePort
         self.adoptedLabel = nil
     }
@@ -215,12 +253,14 @@ public actor PosixUDPChannel {
         remoteHost: String?,
         remotePort: UInt16?,
         remoteAddressFamily: PosixUDPAddressFamily?,
+        allowLoopbackForwarding: Bool = false,
         enableReusePort: Bool
     ) {
         self.requestedLocalPort = localPort
         self.remoteHost = remoteHost
         self.remotePort = remotePort
         self.remoteAddressFamily = remoteAddressFamily
+        self.allowLoopbackForwarding = allowLoopbackForwarding
         self.enableReusePort = enableReusePort
         self.adoptedLabel = nil
     }
@@ -232,6 +272,7 @@ public actor PosixUDPChannel {
         self.remoteHost = nil
         self.remotePort = nil
         self.remoteAddressFamily = nil
+        self.allowLoopbackForwarding = false
         self.enableReusePort = false
         self.adoptedLabel = label
         self.fd = fd
@@ -240,6 +281,9 @@ public actor PosixUDPChannel {
     // MARK: - Lifecycle
 
     public func start() async throws {
+        guard !closed, readSource == nil else {
+            throw VNCProtocolError.protocolViolation("UDP channel has already started or closed")
+        }
         if let adoptedLabel {
             guard fd >= 0, !closed else {
                 throw VNCProtocolError.ioError("UDP adopted descriptor for \(adoptedLabel) is closed")
@@ -254,6 +298,9 @@ public actor PosixUDPChannel {
         // connect all use the peer's address family.
         var remoteStorage: sockaddr_storage?
         if let remoteHost, let remotePort {
+            #if DEBUG
+            let remoteHost = Self.mediaPeerForTesting ?? remoteHost
+            #endif
             guard var storage = Self.resolveHost(
                 remoteHost,
                 requiredFamily: remoteAddressFamily) else {
@@ -269,6 +316,7 @@ public actor PosixUDPChannel {
             throw VNCProtocolError.ioError("UDP socket() failed: \(errnoString())")
         }
         fd = sock
+        setBoolOption(SO_NOSIGPIPE)
 
         if enableReusePort {
             setBoolOption(SO_REUSEADDR)
@@ -306,13 +354,21 @@ public actor PosixUDPChannel {
             }
         }
         guard bindResult == 0 else {
+            let code = errno
             let err = errnoString()
+            let requested = requestedLocalPort ?? 0
+            log.logger.error("Media UDP bind requested=\(requested) failed errno=\(code)")
             closeFD()
             throw VNCProtocolError.ioError("UDP bind(:\(requestedLocalPort ?? 0)) failed: \(err)")
         }
 
-        // connect(remoteIP : remotePort) — native always connects (symmetric).
-        if var remoteAddr = remoteStorage, let remoteHost, let remotePort {
+        // Darwin connect() pins the interface and filters loopback before
+        // recv(). Keep this socket wildcard for Tailscale forwarders. Never
+        // learn a send destination from a received datagram.
+        if allowLoopbackForwarding, let remoteStorage,
+           let peer = DatagramPeer(remoteStorage), !peer.isLoopback {
+            sendDestination = remoteStorage
+        } else if var remoteAddr = remoteStorage, let remoteHost, let remotePort {
             let addrLen = socklen_t(remoteAddr.ss_len)
             let connectResult = withUnsafePointer(to: &remoteAddr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -344,13 +400,13 @@ public actor PosixUDPChannel {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
         startReadSource()
 
-        log.info("POSIX UDP started local=\(boundPort.map(String.init) ?? "?") "
-            + "remote=\(remoteHost ?? "-"):\(remotePort.map(String.init) ?? "-") "
-            + "family=\(family == AF_INET6 ? "IPv6" : "IPv4") "
-            + "reusePort=\(enableReusePort)")
+        let requested = requestedLocalPort ?? 0
+        let actual = boundPort ?? 0
+        let forwarding = sendDestination != nil
+        log.logger.notice("Media UDP bind requested=\(requested) actual=\(actual) forwarding=\(forwarding)")
     }
 
-    /// Receive the next datagram (payload only; connected peer filtering applied).
+    /// Receive the next datagram (payload only, after peer filtering).
     /// Datagrams are delivered in exact socket-drain order.
     public func receive() async throws -> Data {
         try await receiveDatagram().data
@@ -397,13 +453,20 @@ public actor PosixUDPChannel {
         }
     }
 
-    /// Send a datagram to the connected peer.
+    /// Send a datagram to the configured peer.
     public func send(_ data: Data) async throws {
         guard fd >= 0 else {
             throw VNCProtocolError.protocolViolation("UDP channel is not open")
         }
         let sent: Int = data.withUnsafeBytes { raw in
-            Darwin.send(fd, raw.baseAddress, raw.count, 0)
+            if let destination = sendDestination {
+                return withUnsafePointer(to: destination) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.sendto(fd, raw.baseAddress, raw.count, 0, $0, socklen_t(destination.ss_len))
+                    }
+                }
+            }
+            return Darwin.send(fd, raw.baseAddress, raw.count, 0)
         }
         if sent < 0 {
             throw VNCProtocolError.ioError("UDP send failed: \(errnoString())")
@@ -411,9 +474,14 @@ public actor PosixUDPChannel {
         lastSendNanos = DispatchTime.now().uptimeNanoseconds
     }
 
-    /// Whether the peer has delivered anything on this channel yet.
+    /// Raw socket activity, including packets that may fail authentication.
     public var hasReceivedDatagram: Bool {
-        stateLock.withLock { lockedReceivedDatagram }
+        let counts = ingressCounts
+        return counts.peer != 0 || counts.loopback != 0
+    }
+
+    nonisolated var ingressCounts: (peer: UInt64, loopback: UInt64) {
+        stateLock.withLock { ingress }
     }
 
     /// Test hook: receivers currently parked waiting for a datagram, so a test
@@ -443,8 +511,12 @@ public actor PosixUDPChannel {
         stateLock.lock()
         lockedClosed = true
         let waiters = receiveWaiters
+        let counts = ingress
         receiveWaiters.removeAll()
         stateLock.unlock()
+        if let boundPort {
+            log.logger.notice("Media UDP closed local=\(boundPort) peer=\(counts.peer) loopback=\(counts.loopback)")
+        }
         for waiter in waiters {
             switch waiter {
             case .single(let cont):
@@ -506,6 +578,7 @@ public actor PosixUDPChannel {
     private func startReadSource() {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: readQueue)
         let capturedFD = fd
+        let directPeer = sendDestination.flatMap(DatagramPeer.init)
         let scratch = ReadScratchBuffer()
         source.setCancelHandler { Darwin.close(capturedFD) }
         source.setEventHandler { [weak self] in
@@ -519,8 +592,27 @@ public actor PosixUDPChannel {
             var lastArrivalNanos: UInt64 = 0
             // Publish while draining a long keyframe, even when the socket
             // never becomes empty. Return periodically to service cancellation.
+            var loopbackCount = 0
+            var sender = sockaddr_storage()
             for _ in 0..<512 {
-                let n = recv(capturedFD, scratch.pointer, scratch.capacity, MSG_DONTWAIT)
+                let n: Int
+                if let directPeer {
+                    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                    n = withUnsafeMutablePointer(to: &sender) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.recvfrom(capturedFD, scratch.pointer, scratch.capacity, MSG_DONTWAIT, $0, &length)
+                        }
+                    }
+                    if n > 0 {
+                        guard let source = DatagramPeer(sender) else { continue }
+                        if source != directPeer {
+                            guard source.isLoopback else { continue }
+                            loopbackCount += 1
+                        }
+                    }
+                } else {
+                    n = recv(capturedFD, scratch.pointer, scratch.capacity, MSG_DONTWAIT)
+                }
                 if n > 0 {
                     // Preserve per-datagram arrival timestamps so probe-train
                     // bandwidth estimation never sees zero elapsed duration.
@@ -530,15 +622,16 @@ public actor PosixUDPChannel {
                         data: Data(bytes: scratch.pointer, count: n),
                         arrivalNanos: arrivalNanos))
                     if batch.count == 64 {
-                        self?.publishBatchInOrder(batch, nowNanos: lastArrivalNanos)
+                        self?.publishBatchInOrder(batch, loopbackCount: loopbackCount, nowNanos: lastArrivalNanos)
                         batch.removeAll(keepingCapacity: true)
+                        loopbackCount = 0
                     }
                 } else if n < 0 && errno != EINTR {
                     break
                 }
             }
             if !batch.isEmpty {
-                self?.publishBatchInOrder(batch, nowNanos: lastArrivalNanos)
+                self?.publishBatchInOrder(batch, loopbackCount: loopbackCount, nowNanos: lastArrivalNanos)
             }
         }
         readSource = source
@@ -551,6 +644,7 @@ public actor PosixUDPChannel {
     /// `nonisolated` — runs on the serial read queue, not the actor.
     private nonisolated func publishBatchInOrder(
         _ batch: [PosixUDPDatagram],
+        loopbackCount: Int,
         nowNanos: UInt64
     ) {
         enum PendingResume {
@@ -560,7 +654,8 @@ public actor PosixUDPChannel {
 
         stateLock.lock()
         guard !lockedClosed else { stateLock.unlock(); return }
-        lockedReceivedDatagram = true
+        ingress.peer &+= UInt64(batch.count - loopbackCount)
+        ingress.loopback &+= UInt64(loopbackCount)
 
         // Zero-copy fast path: when no datagrams are queued and the oldest
         // waiter is a batch waiter large enough for the entire burst, hand off

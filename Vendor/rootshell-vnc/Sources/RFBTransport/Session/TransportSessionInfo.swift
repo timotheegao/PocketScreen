@@ -49,6 +49,18 @@ public struct EncodingUsage: Sendable, Equatable {
     public let bytes: UInt64
 }
 
+/// Counts accepted socket sources separately from authentication results.
+/// Pre-key packets have no authentication result until replay.
+public struct AppleMediaUDPStatistics: Sendable, Equatable {
+    public internal(set) var peerPackets: UInt64 = 0
+    public internal(set) var loopbackPackets: UInt64 = 0
+    public internal(set) var srtpAccepted: UInt64 = 0
+    public internal(set) var srtpRejected: UInt64 = 0
+    public internal(set) var srtcpAccepted: UInt64 = 0
+    public internal(set) var srtcpRejected: UInt64 = 0
+    public internal(set) var malformed: UInt64 = 0
+}
+
 /// Immutable live-statistics snapshot. Cumulative counters cover the current
 /// connection; `recent*` fields describe the window since the previous
 /// `statisticsSnapshot()` call and are nil on the first call or when the
@@ -60,9 +72,11 @@ public struct TransportStatistics: Sendable, Equatable {
     // Apple media (High Performance) path, all zero in standard mode.
     public let mediaBytesReceived: UInt64
     public let mediaPacketsReceived: UInt64
-    /// Measured before SRTP validation, so pre-key UDP still counts.
+    /// Start of the post-configuration UDP probe.
     public let udpProbeStarted: ContinuousClock.Instant?
+    /// At least one media channel authenticated SRTP or SRTCP.
     public let receivedMediaDatagram: Bool
+    public let mediaUDP: AppleMediaUDPStatistics
     public let audioPacketsReceived: UInt64
     /// Packets confirmed lost after the reorder window expired.
     public let packetsLostCumulative: UInt64

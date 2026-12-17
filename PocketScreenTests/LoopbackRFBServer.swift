@@ -45,7 +45,8 @@ final class LoopbackRFBServer: @unchecked Sendable {
     }
 
     enum AppleDesktop: Sendable {
-        case blackholeMedia, oneDatagram, silentMedia, lockedBeforeKey, slow5K, silentStandard, tiled, dct, streaming, pressure
+        case blackholeMedia, senderReport, symmetricMedia, silentMedia, lockedBeforeKey
+        case slow5K, silentStandard, tiled, dct, streaming, pressure
         case physicalResize
     }
 
@@ -76,6 +77,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
 
     struct FrameTraffic {
         var answers: [ContinuousClock.Instant] = []
+        var mediaKeys: [UInt16: (outbound: Data, inbound: Data)] = [:]
         var standardInit: ContinuousClock.Instant?
         var intervals: [UInt16] = []
         var selected: [UInt16] = []
@@ -397,22 +399,6 @@ private extension LoopbackRFBServer {
         }
     }
 
-    func aesECB(_ bytes: Data, key: Data, operation: Int) throws -> Data {
-        var result = Data(count: bytes.count)
-        var written = 0
-        let status = result.withUnsafeMutableBytes { output in
-            key.withUnsafeBytes { secret in
-                bytes.withUnsafeBytes { input in
-                    CCCrypt(CCOperation(operation), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
-                            secret.baseAddress, secret.count, nil, input.baseAddress, input.count,
-                            output.baseAddress, output.count, &written)
-                }
-            }
-        }
-        guard status == kCCSuccess, written == bytes.count else { throw Fault.unexpectedInput }
-        return result
-    }
-
     func authenticateMac(_ client: Int32, delay: TimeInterval) throws -> Data {
         let request = try receive(15, from: client)
         guard request == Data([33, 0, 0, 0, 10, 1, 0, 82, 83, 65, 49, 0, 0, 0, 0]) else {
@@ -456,7 +442,7 @@ private extension LoopbackRFBServer {
             initializations.append(flags)
             if flags == 0x81, traffic.standardInit == nil { traffic.standardInit = .now }
         }
-        let media = [.blackholeMedia, .oneDatagram, .lockedBeforeKey, .silentMedia].contains(desktop)
+        let media = [.blackholeMedia, .senderReport, .symmetricMedia, .lockedBeforeKey, .silentMedia].contains(desktop)
         guard flags == (media ? 0xc1 : 0x81) else { throw Fault.unexpectedInput }
         Thread.sleep(forTimeInterval: delay)
         try serverInit(to: client, apple: desktop)
@@ -496,7 +482,16 @@ private extension LoopbackRFBServer {
         guard try receive(8, from: client) == Data([0x12, 0, 0, 2, 0, 1, 0, 0]) else {
             throw Fault.unexpectedInput
         }
-        let udp = media ? try offerBlackhole(client, stream: stream) : nil
+        let udp: Int32?
+        if desktop == .symmetricMedia {
+            // AVC message one, audio and video ports at offsets 8 and 14.
+            let ports = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 242,
+                              0, 16, 0, 1, 0, 1, 0, 0, 0, 0, 0x17, 0x0c, 0, 0, 0, 0, 0x17, 0x0d])
+            try send(stream.frame(ports), to: client)
+            udp = nil
+        } else {
+            udp = media ? try offerBlackhole(client, stream: stream) : nil
+        }
         defer { if let udp { Darwin.close(udp) } }
         var updates = 0
         var subscription: Data?
@@ -529,16 +524,28 @@ private extension LoopbackRFBServer {
             let message = try stream.decode(receive(Int(size), from: client))
             switch message.first {
             case 0x1c where media:
+                guard message.count >= 0xdc else { throw Fault.unexpectedInput }
+                let videoOffset = 0x80 + Int(word(message, at: 10))
+                guard videoOffset + 92 <= message.count else { throw Fault.unexpectedInput }
                 recording.withLock {
+                    if desktop == .symmetricMedia {
+                        for (port, offset) in [(UInt16(5900), 0x24), (5901, videoOffset)] {
+                            traffic.mediaKeys[port] = (
+                                message.subdata(in: offset..<(offset + 46)),
+                                message.subdata(in: (offset + 46)..<(offset + 92)))
+                        }
+                    }
                     mediaAnswerReceived = true
                     traffic.answers.append(.now)
                 }
-                if desktop == .oneDatagram, let udp {
+                if desktop == .senderReport, let udp {
                     // Symmetric UDP: send from the advertised server port
                     // to the connected viewer socket on the same port.
                     var address = sockaddr_in()
                     var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    let packet: [UInt8] = [0x80, 0x65, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 42]
+                    let key = message.subdata(in: (videoOffset + 46)..<(videoOffset + 92))
+                    let report = Data([0x80, 200, 0, 6, 0, 0, 0, 2]) + Data(repeating: 1, count: 20)
+                    let packet = try Array(AppleSRTCPContext(mediaKey: key).protect(report, senderSSRC: 2))
                     let sent = withUnsafeMutablePointer(to: &address) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { peer -> Int in
                             guard getsockname(udp, peer, &length) == 0 else { return -1 }
@@ -728,6 +735,22 @@ private extension LoopbackRFBServer {
 }
 
 extension LoopbackRFBServer {
+    func aesECB(_ bytes: Data, key: Data, operation: Int) throws -> Data {
+        var result = Data(count: bytes.count)
+        var written = 0
+        let status = result.withUnsafeMutableBytes { output in
+            key.withUnsafeBytes { secret in
+                bytes.withUnsafeBytes { input in
+                    CCCrypt(CCOperation(operation), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
+                            secret.baseAddress, secret.count, nil, input.baseAddress, input.count,
+                            output.baseAddress, output.count, &written)
+                }
+            }
+        }
+        guard status == kCCSuccess, written == bytes.count else { throw Fault.unexpectedInput }
+        return result
+    }
+
     /// Full duplex, 200 ms propagation per direction and 500,000 bytes/s
     /// serialization. Independent bounded queues overlap propagation with
     /// serialization and never hold up an upstream pointer behind a downlink.

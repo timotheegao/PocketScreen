@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import RFBProtocol
 import Security
 import Synchronization
@@ -388,6 +389,10 @@ public actor TransportSession {
     /// peer. Tailscale names stay as hostnames so iOS Network Extension routing
     /// retains the endpoint identity used to establish the cellular VPN path.
     private var appleMediaRemoteHost: String
+    private let usesTailscaleRoute: Bool
+    private var usesTailscaleMedia: Bool {
+        usesTailscaleRoute || AppleMediaNetworkProfile.isTailscaleHost(appleMediaRemoteHost)
+    }
     /// When media keeps a Tailscale hostname, constrain its lookup to TCP's
     /// selected family so DNS route setup cannot split TCP and UDP.
     private var appleMediaRemoteAddressFamily: PosixUDPAddressFamily?
@@ -593,13 +598,15 @@ public actor TransportSession {
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
     private var acceptedAppleMediaStream = false
     private var udpProbeStarted: ContinuousClock.Instant?
-    private var receivedMediaDatagram = false
+    // Only successful unprotect with the active keys proves UDP reachability.
+    // A valid audio packet can end the probe, but video still needs its own NAT mapping.
+    private var authenticatedMediaChannels: Set<ObjectIdentifier> = []
 
-    package var silentUDPProbeStart: ContinuousClock.Instant? {
-        guard acceptedAppleMediaStream, requestAppleMediaStream, !receivedMediaDatagram,
+    package var silentUDPProbe: (start: ContinuousClock.Instant, isTailscale: Bool)? {
+        guard acceptedAppleMediaStream, requestAppleMediaStream, authenticatedMediaChannels.isEmpty,
               handshakeComplete, !isDisconnecting, !terminalDisconnectHandled,
-              !udpChannels.isEmpty else { return nil }
-        return udpProbeStarted
+              !udpChannels.isEmpty, let udpProbeStarted else { return nil }
+        return (udpProbeStarted, usesTailscaleMedia)
     }
     private var drainedAppleMediaControlBytes = 0
     private var appleMediaControlBuffer = Data()
@@ -706,8 +713,17 @@ public actor TransportSession {
     /// decoder confirm that its gated source corresponds to observed RTP loss.
     private var appleMediaLastFrameLossFeedback: [UInt32: AppleMediaFrameLossFeedback] = [:]
     private var appleMediaMostRecentFrameLossSSRC: UInt32?
-    /// RTP-shaped datagrams no configured SRTP key could authenticate (dropped).
-    private var appleMediaUnprotectFailures: UInt64 = 0
+    private var mediaUDP = AppleMediaUDPStatistics()
+
+    private var mediaUDPSnapshot: AppleMediaUDPStatistics {
+        var snapshot = mediaUDP
+        for channel in udpChannels {
+            let counts = channel.ingressCounts
+            snapshot.peerPackets &+= counts.peer
+            snapshot.loopbackPackets &+= counts.loopback
+        }
+        return snapshot
+    }
     /// True once the session is known to be encrypted (ComCryption configured),
     /// i.e. SRTP keys WILL arrive on the control channel.
     private var appleMediaExpectsSRTP = false
@@ -996,6 +1012,7 @@ public actor TransportSession {
         requestsVirtualDisplays: Bool = false,
         appleMediaTilesPerFrameOverride: UInt64? = nil,
         appleMediaBandwidthProfile: AppleMediaBandwidthProfile = .full,
+        usesTailscaleRoute: Bool = false,
         fullBandwidthPixelLimit: Int? = nil,
         serverRendersCursor: Bool = false,
         connection: (any RFBConnection)? = nil,
@@ -1060,6 +1077,7 @@ public actor TransportSession {
         )
         self.dialHost = host
         self.appleMediaRemoteHost = host
+        self.usesTailscaleRoute = usesTailscaleRoute || AppleMediaNetworkProfile.isTailscaleHost(host)
         self.appleMediaRemoteAddressFamily = nil
         self.tlsIdentityHost = host
         self.port = port
@@ -1111,7 +1129,8 @@ public actor TransportSession {
         peakStreamUpdates = 0
         directFramebufferUpdates = 0
         udpProbeStarted = nil
-        receivedMediaDatagram = false
+        mediaUDP = AppleMediaUDPStatistics()
+        authenticatedMediaChannels.removeAll()
         framebufferRectCount = 0
         framebufferEncodingTraffic = [:]
         statsPreviousSample = nil
@@ -1669,7 +1688,8 @@ public actor TransportSession {
             mediaBytesReceived: appleRCTLTotalBytesReceived,
             mediaPacketsReceived: mediaPackets,
             udpProbeStarted: udpProbeStarted,
-            receivedMediaDatagram: receivedMediaDatagram,
+            receivedMediaDatagram: !authenticatedMediaChannels.isEmpty,
+            mediaUDP: mediaUDPSnapshot,
             audioPacketsReceived: UInt64(appleRCTLAudioPacketsReceived),
             packetsLostCumulative: lostCumulative,
             bandwidthEstimateKbps: controller.map { Double($0.bandwidthEstimateBps) / 1_000 },
@@ -6822,7 +6842,6 @@ public actor TransportSession {
         appleMediaVideoLocalSSRCs.removeAll(keepingCapacity: true)
         appleMediaExpectsSRTP = true
         appleMediaPreKeyDatagrams.removeAll(keepingCapacity: true)
-        appleMediaUnprotectFailures = 0
 
         appleMediaVideoSSRCChannels.removeAll(keepingCapacity: true)
         appleMediaSentBootstrapVideoReceiverReport = false
@@ -6935,8 +6954,10 @@ public actor TransportSession {
             try await startAppleMediaStreamUDPIfNeeded(bindings: bindings)
         } catch {
             guard canStartAppleMediaUDP else { return }
-            reportAppleMediaUnavailable(
-                "media socket failed: \(error.localizedDescription)")
+            // System errors may contain an endpoint. Keep the public fallback
+            // trigger independent of the private error detail.
+            log.error("Apple media socket failed: \(error.localizedDescription)")
+            reportAppleMediaUnavailable("media socket failed")
         }
     }
 
@@ -6987,16 +7008,8 @@ public actor TransportSession {
     }
 
     private func startAppleMediaUDPChannel(binding: AppleMediaUDPBinding) async throws {
-        // Configure the symmetric-port media socket (address family follows
-        // the selected media peer: normally TCP's exact numeric endpoint, or
-        // TCP-family-constrained resolution for a Tailscale hostname):
-        //   socket(family, DGRAM) + SO_REUSEADDR + SO_REUSEPORT
-        //   + bind(wildcard:port) + connect(serverIP:port)
-        // Symmetric RTP uses the same port both ends; SO_REUSEPORT is what lets
-        // the viewer bind a UDP port the server already holds (loopback / same
-        // machine). Network.framework does not reliably expose SO_REUSEPORT,
-        // which is why the previous unconnected listener never received on
-        // loopback.
+        // Bind before answering the offer. On a Tailscale route the local
+        // forwarding path shares the primary socket and ordered receive FIFO.
         let channel: PosixUDPChannel
         if let datagramProvider {
             let fd = try await datagramProvider(
@@ -7012,6 +7025,7 @@ public actor TransportSession {
                 remoteHost: appleMediaRemoteHost,
                 remotePort: binding.remotePort,
                 remoteAddressFamily: appleMediaRemoteAddressFamily,
+                allowLoopbackForwarding: usesTailscaleMedia,
                 enableReusePort: true
             )
         }
@@ -7037,21 +7051,11 @@ public actor TransportSession {
 
         let decryptor = appleMediaSRTPDecryptor
         let captureRawUDPDump = appleMediaUDPDatagramDumpPath != nil
-        let mayReflectKeepalive = isLoopbackHost(appleMediaRemoteHost) && actualPort == binding.remotePort
         let readTask = Task { [weak self, channel, decryptor, captureRawUDPDump] in
-            var sawDatagram = false
             while !Task.isCancelled {
                 do {
                     let datagrams = try await channel.receiveDatagramBatch()
-                    // Count even pre-key packets and audio. A reflected empty
-                    // receiver report on a symmetric loopback socket is our
-                    // own NAT keepalive, not evidence of a working media path.
-                    if !sawDatagram, datagrams.contains(where: {
-                        !mayReflectKeepalive || $0.data != Self.appleMediaUDPKeepaliveDatagram
-                    }) {
-                        sawDatagram = true
-                        await self?.noteMediaDatagram()
-                    }
+                    guard !Task.isCancelled else { break }
                     if captureRawUDPDump {
                         await self?.handleAppleMediaUDPDatagrams(
                             datagrams,
@@ -7074,8 +7078,6 @@ public actor TransportSession {
         startAppleMediaUDPKeepalive(on: channel)
     }
 
-    private func noteMediaDatagram() { receivedMediaDatagram = true }
-
     /// An empty Receiver Report with no SRTCP trailer: the peer discards it,
     /// but a NAT or stateful firewall on the path records the flow.
     private nonisolated static let appleMediaUDPKeepaliveDatagram = Data(
@@ -7087,14 +7089,16 @@ public actor TransportSession {
     /// datagram; this repeats it twice a second until media arrives, then
     /// only when the channel has been silent for 15 s.
     private func startAppleMediaUDPKeepalive(on channel: PosixUDPChannel) {
-        let task = Task { [channel] in
+        let task = Task { [weak self, channel] in
             let started = DispatchTime.now().uptimeNanoseconds
             var opening = true
             while !Task.isCancelled {
                 try? await Task.sleep(for: opening ? .milliseconds(500) : .seconds(5))
                 if Task.isCancelled { return }
                 let age = DispatchTime.now().uptimeNanoseconds &- started
-                let received = await channel.hasReceivedDatagram
+                guard let received = await self?.authenticatedMediaChannels.contains(ObjectIdentifier(channel)) else {
+                    return
+                }
                 opening = age < 10_000_000_000 && !received
                 let idle = await channel.nanosecondsSinceLastSend
                 if opening || idle.map({ $0 >= 15_000_000_000 }) ?? true {
@@ -7112,6 +7116,7 @@ public actor TransportSession {
         _ datagrams: [PosixUDPDatagram],
         from channel: PosixUDPChannel
     ) {
+        guard udpChannels.contains(where: { $0 === channel }) else { return }
         let processingStart = DispatchTime.now().uptimeNanoseconds
         for datagram in datagrams {
             handleAppleMediaUDPDatagram(
@@ -7135,7 +7140,7 @@ public actor TransportSession {
         from channel: PosixUDPChannel
     ) {
         let items = batch.items
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, udpChannels.contains(where: { $0 === channel }) else { return }
         let generationMatches = batch.generation == appleMediaSRTPDecryptorGeneration
         let processingStart = DispatchTime.now().uptimeNanoseconds
         var batchClockNanos = processingStart
@@ -7189,12 +7194,12 @@ public actor TransportSession {
                         emitAppleMediaRTPBatch(releasedBatch)
                         releasedBatch.removeAll(keepingCapacity: true)
                     }
-                    let failuresBefore = appleMediaUnprotectFailures
+                    let failuresBefore = mediaUDP.srtpRejected
                     handleAppleMediaUDPDatagram(
                         wire,
                         arrivalNanos: arrivalNanos,
                         from: channel)
-                    if appleMediaUnprotectFailures == failuresBefore {
+                    if mediaUDP.srtpRejected == failuresBefore {
                         reauthenticatedCount += 1
                     } else {
                         replacedKeyRejectCount += 1
@@ -7244,10 +7249,6 @@ public actor TransportSession {
         appleMediaIngressMaximumBatchSinceDiagnostic = max(
             appleMediaIngressMaximumBatchSinceDiagnostic,
             items.count)
-    }
-
-    private nonisolated func isLoopbackHost(_ host: String) -> Bool {
-        host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 
     private func stopAppleMediaUDP() async {
@@ -7307,20 +7308,23 @@ public actor TransportSession {
         appleMediaVideoLocalSSRCs.removeAll()
         appleMediaLocalSSRC = 0
         appleLastKeyframeRequestNanos = 0
-        for task in udpReadTasks {
-            task.cancel()
+        // Retire all sockets before suspending. A final queued batch cannot
+        // enter a replacement stream while the readers are being cancelled.
+        if !udpChannels.isEmpty {
+            let counts = mediaUDPSnapshot
+            mediaUDP = counts
+            log.logger.notice("Media UDP SRTP pass=\(counts.srtpAccepted) drop=\(counts.srtpRejected) SRTCP pass=\(counts.srtcpAccepted) drop=\(counts.srtcpRejected) malformed=\(counts.malformed)")
         }
+        let tasks = udpReadTasks + udpKeepaliveTasks
+        let channels = udpChannels
         udpReadTasks.removeAll()
-        for task in udpKeepaliveTasks {
-            task.cancel()
-        }
         udpKeepaliveTasks.removeAll()
-
-        for channel in udpChannels {
-            await channel.close()
-        }
         udpChannels.removeAll()
         appleMediaUDPBindings.removeAll()
+        authenticatedMediaChannels.removeAll()
+        for task in tasks { task.cancel() }
+        for channel in channels { await channel.close() }
+        for task in tasks { await task.value }
     }
 
     /// Build one SRTP receive context per server-to-viewer key so every media
@@ -7607,16 +7611,15 @@ public actor TransportSession {
     ) {
         dumpAppleMediaUDPDatagramIfRequested(datagram)
 
-        if isAppleMediaRTCPPacket(datagram) {
-            handleAppleMediaServerSenderReport(
-                datagram,
-                arrivalNanos: arrivalNanos)
+        // Preserve plaintext debugging only on direct, unencrypted sessions.
+        // Never feed unverified bytes to the media sink or feedback machinery
+        // when a local forwarder can reach the socket.
+        if appleMediaSRTPContexts.isEmpty, !appleMediaExpectsSRTP, !usesTailscaleMedia {
             continuation?.yield(.udpDatagram(datagram))
             return
         }
-
-        guard let ssrc = appleMediaRTPSSRC(datagram) else {
-            continuation?.yield(.udpDatagram(datagram))
+        guard datagram.count >= 12, datagram[datagram.startIndex] >> 6 == 2 else {
+            mediaUDP.malformed &+= 1
             return
         }
 
@@ -7628,13 +7631,19 @@ public actor TransportSession {
         // band stayed dead/corrupt for the ENTIRE session (this stream never
         // repeats an IRAP), intermittently by pure timing. Buffer pre-key
         // datagrams and replay them in arrival order the moment keys arrive.
-        if appleMediaSRTPContexts.isEmpty, appleMediaExpectsSRTP {
+        if appleMediaSRTPContexts.isEmpty {
             if appleMediaPreKeyDatagrams.count >= 4096 {
                 appleMediaPreKeyDatagrams.removeFirst()
             }
             appleMediaPreKeyDatagrams.append((datagram, channel))
             return
         }
+
+        if isAppleMediaRTCPPacket(datagram) {
+            handleAppleMediaServerSenderReport(datagram, arrivalNanos: arrivalNanos, from: channel)
+            return
+        }
+        guard let ssrc = appleMediaRTPSSRC(datagram) else { return }
 
         // Fast path: SSRC already bound to a context.
         if let context = appleMediaSRTPContextBySSRC[ssrc],
@@ -7666,27 +7675,11 @@ public actor TransportSession {
             }
         }
 
-        // SRTP is configured but no key authenticates this packet: it is
-        // ciphertext (or noise) and must NEVER travel toward the decoder —
-        // VNCSession's .udpDatagram path used to feed these to the demuxer,
-        // where the encrypted payload parsed as garbage NAL units and
-        // permanently re-corrupted the video (~2 pkts/s on a live server).
-        // Only a session with no SRTP contexts (plaintext/loopback debugging)
-        // still forwards raw datagrams.
-        if !appleMediaSRTPContexts.isEmpty {
-            appleMediaUnprotectFailures &+= 1
-            if appleMediaUnprotectFailures & 0xFF == 1 { // log 1st, then every 256th
-                log.warning("Dropped undecryptable media datagram ssrc=0x\(String(ssrc, radix: 16)) "
-                    + "count=\(self.appleMediaUnprotectFailures)")
-            }
-            return
+        mediaUDP.srtpRejected &+= 1
+        if mediaUDP.srtpRejected & 0xFF == 1 {
+            log.warning("Dropped undecryptable media datagram ssrc=0x\(String(ssrc, radix: 16)) "
+                + "count=\(self.mediaUDP.srtpRejected)")
         }
-
-        acceptAppleMediaRTPPacket(
-            datagram,
-            wireByteCount: datagram.count,
-            arrivalNanos: arrivalNanos,
-            from: channel)
     }
 
     private func bindAppleMediaFeedbackRouteIfAvailable(
@@ -7768,6 +7761,8 @@ public actor TransportSession {
         deferReorderSchedule: Bool
     ) {
         guard let header = parseAppleMediaRTPHeader(packet) else { return }
+        mediaUDP.srtpAccepted &+= 1
+        authenticatedMediaChannels.insert(ObjectIdentifier(channel))
         guard header.payloadType == 100 else {
             // The only non-video RTP source in this profile is remote audio.
             // Native acknowledges it with a one-source RR+empty-CNAME SDES
@@ -8271,7 +8266,8 @@ public actor TransportSession {
     /// timestamp the server needs to estimate RTT.
     private func handleAppleMediaServerSenderReport(
         _ datagram: Data,
-        arrivalNanos: UInt64
+        arrivalNanos: UInt64,
+        from channel: PosixUDPChannel
     ) {
         var decoded: Data?
         var routes = appleMediaFeedbackRoutes
@@ -8280,12 +8276,17 @@ public actor TransportSession {
         }
         for route in routes {
             if let rtcp = try? route.receiveRTCPContext.unprotect(datagram) {
+                mediaUDP.srtcpAccepted &+= 1
+                authenticatedMediaChannels.insert(ObjectIdentifier(channel))
                 decoded = rtcp
                 break
             }
         }
-        guard let rtcp = decoded,
-              let timing = appleMediaSenderReportTiming(
+        guard let rtcp = decoded else {
+            mediaUDP.srtcpRejected &+= 1
+            return
+        }
+        guard let timing = appleMediaSenderReportTiming(
                 from: rtcp,
                 arrivalNanos: arrivalNanos) else { return }
         appleMediaSenderReports[timing.remoteSSRC] = timing

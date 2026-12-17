@@ -991,7 +991,7 @@ extension LoopbackRFBIntegrationTests {
         try await waitUntil(budget: .seconds(9)) { client.isInputReady && client.presentation.path == .standard }
         let first = answer.duration(to: .now)
         let standard = answer.duration(to: try #require(server.frameTraffic.standardInit))
-        #expect(probe >= .milliseconds(2600) && probe <= .milliseconds(3100))
+        #expect(probe >= .milliseconds(3500) && probe <= .milliseconds(4000))
         #expect(standard > trigger && first > standard && first < .seconds(10))
         #expect(client.diagnostics?.securityType == 33 && client.allowsSavedPasswordEntry)
         #expect(server.clientInits == [0xc1, 0x81] && server.authenticationCount == 2)
@@ -1072,16 +1072,16 @@ extension LoopbackRFBIntegrationTests {
 }
 
 extension LoopbackRFBIntegrationTests {
-    @Test func oneRealDatagramSuppressesFastFallbackOnEncryptedRelay() async throws {
-        let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.oneDatagram)])
+    @Test func authenticatedSenderReportSuppressesFastFallbackOnEncryptedRelay() async throws {
+        let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.senderReport)])
         let (client, profile) = startupSession(server, standard: false)
         defer { client.disconnect() }
         try await client.connect(to: profile) { "fixture" }
         try await waitUntil { server.didReceiveMediaAnswer }
-        try await Task.sleep(for: .seconds(3))
+        try await Task.sleep(for: .milliseconds(3600))
         let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
         let elapsed = try #require(stats.udpProbeStarted).duration(to: .now)
-        #expect(stats.receivedMediaDatagram && stats.isHighPerformanceMode && elapsed > .seconds(3))
+        #expect(stats.receivedMediaDatagram && stats.isHighPerformanceMode && elapsed > .milliseconds(3500))
         #expect(client.state == .connected && server.clientInits == [0xc1])
         print("DCT UDP datagram=\(stats.receivedMediaDatagram) elapsed=\(elapsed) inits=\(server.clientInits)")
     }

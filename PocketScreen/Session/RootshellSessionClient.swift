@@ -1,4 +1,5 @@
 import Observation
+import OSLog
 import UIKit
 import RFBProtocol
 import rootshellVNC
@@ -335,7 +336,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         reconcileAudio()
         reconcileClipboard()
         if lock, active.configuration.videoQualityMode == .adaptive {
-            fallBackToStandard(active, forLock: true)
+            fallBackToStandard(active, forLock: true, reason: "screen locked")
             return
         }
         if isInputReady {
@@ -370,14 +371,17 @@ final class RootshellSessionClient: RemoteSessionClient {
                 guard let self, let active, self.session === active, self.canvasActive,
                       active.connectionState.isConnected, !self.isInputReady else { return }
                 if adaptive {
-                    probeDeadline = await active.silentUDPProbeStart().map { $0 + .milliseconds(2600) }
+                    probeDeadline = await active.silentUDPProbe().map {
+                        $0.start + .milliseconds($0.isTailscale ? 3500 : 2600)
+                    }
                     guard !Task.isCancelled, self.session === active, self.canvasActive,
                           active.connectionState.isConnected, !self.isInputReady else { return }
                     if let probeDeadline, probeDeadline <= .now, let endpoint = self.endpoint {
                         if self.dialPath == self.routes.path() {
                             self.udp.mark(endpoint, path: self.dialPath)
                         }
-                        self.fallBackToStandard(active, forLock: self.lockIndicated)
+                        self.fallBackToStandard(active, forLock: self.lockIndicated,
+                                                reason: "UDP probe expired without authenticated media")
                         return
                     }
                     guard ContinuousClock.now >= deadline else { continue }
@@ -389,7 +393,7 @@ final class RootshellSessionClient: RemoteSessionClient {
                 let nativeMedia = active.getDiagnostics().clientVersion?.isApple == true
                 let receivedBytes = progress.lastByte.map { $0 > start } ?? false
                 if adaptive && (nativeMedia || !receivedBytes || deadline <= .now) {
-                    self.fallBackToStandard(active, forLock: self.lockIndicated)
+                    self.fallBackToStandard(active, forLock: self.lockIndicated, reason: "first picture deadline")
                     return
                 }
                 if deadline <= .now {
@@ -400,12 +404,13 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
     }
 
-    private func fallBackToStandard(_ active: VNCSession, forLock: Bool) {
+    private func fallBackToStandard(_ active: VNCSession, forLock: Bool, reason: String) {
         guard session === active, active.connectionState.isConnected,
               active.configuration.videoQualityMode == .adaptive else { return }
         // A fresh ClientInit negotiates the Standard keys and framebuffer
         // subscription together. willReconnect drains the old input stream.
         if reconnect(active, preferences: preferences, forceStandard: true) {
+            VNCLogger.session.logger.notice("Media fallback ClientInit=0x81 reason=\(reason, privacy: .public)")
             if forLock { recovery.fellBackForLock() }
             else { recovery.fellBackForMedia() }
         } else if active.connectionState.isConnected {
@@ -741,6 +746,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0), securityPolicy: policy
         )
         configuration.fullBandwidthPixelLimit = plan.fullBandwidthPixelLimit
+        configuration.usesTailscaleRoute = endpoint.kind == .tailscale
         let session = VNCSession(configuration: configuration)
         session.tcpDialAttempts = 1
         session.setRemoteAudioPlaybackAllowed(false)
@@ -770,8 +776,10 @@ final class RootshellSessionClient: RemoteSessionClient {
                 self.nextConfigurationIsControlled = true
             }
         }
-        session.onMediaBootstrapFailure = { [weak self, weak session] _ in
-            if let self, let session { self.fallBackToStandard(session, forLock: self.lockIndicated) }
+        session.onMediaBootstrapFailure = { [weak self, weak session] reason in
+            if let self, let session {
+                self.fallBackToStandard(session, forLock: self.lockIndicated, reason: reason)
+            }
         }
         session.allowsDisplayResize = { [weak self, weak session] in
             guard let self, let session, self.session === session, self.state == .connected, self.canvasActive,

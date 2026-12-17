@@ -165,6 +165,10 @@ public struct VNCConfiguration: Sendable {
     /// below the full profile's 20 Mbps floor, with a 6 Mbps ceiling.
     public var highPerformanceBandwidth: AppleMediaBandwidthProfile
 
+    /// Allow authenticated loopback forwarding for a Tailscale route even
+    /// when a custom hostname or subnet route obscures the tailnet address.
+    public var usesTailscaleRoute = false
+
     /// Optional pixel budget for the full profile, applied at offer time.
     /// A nil budget preserves the host's unconditional selection.
     public var fullBandwidthPixelLimit: Int?

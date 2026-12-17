@@ -8,13 +8,15 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 `RFBPreflightClient` checks the server banner and offered security types before the app submits credentials. `RootshellSessionClient` uses the selected security policy in the authenticated session. The security type and the negotiated content encryption are separate values.
 
-After 2.6 seconds of silence on negotiated UDP sockets with live TCP, the app closes the media connection and authenticates again on the selected endpoint with Standard ClientInit (0x81). Standard negotiates its own stream key. The app remembers silent UDP for five minutes per host, port, route and network path. The active session keeps the result across unlock and settings changes. A path change or Retry High Performance allows a new probe.
+After sending the media configuration, the app waits up to 3.5 seconds on Tailscale and 2.6 seconds on other routes for an authenticated SRTP or SRTCP packet. If TCP remains connected and no packet authenticates, the app closes the media connection and authenticates again on the selected endpoint with Standard ClientInit (0x81). Standard negotiates its own stream key. The app remembers failed UDP probes for five minutes per host, port, route and network path. The active session keeps the result across unlock and settings changes. A path change or Retry High Performance allows a new probe.
 
 `RemoteSessionRun` keeps the desktop page and its temporary credential while an eligible connection is retried. Returning from the background reuses a live connection or allows one automatic retry for an eligible loss. The disconnect card waits for the retry result. A successful replacement clears the obscured disconnect picture after its first complete frame. The profile store merges settings and connection history into the latest matching profile.
 
 ## Media and clipboard
 
 `MediaPolicy` chooses the bandwidth profile from the selected route and network cost. For Automatic on a physical Mac display, the app also supplies a 3840 × 2160 pixel budget. The transport checks the known display size before the first media offer, pins the profile for that connection and reports the result to the app. A manual selection bypasses the pixel budget.
+
+On Tailscale, a wildcard UDP socket on each negotiated port accepts the exact Mac endpoint and packets from a local loopback forwarder. Keepalives and protected feedback always go to the configured Mac endpoint. Only packets authenticated with current stream keys can end the probe or drive feedback. The session counts direct and forwarded packets separately from SRTP and SRTCP authentication results.
 
 `PosixUDPChannel` requests up to 8 MiB of receive buffer and falls back to smaller sizes when the kernel refuses a request. The read queue delivers batches of up to 64 datagrams in order. A single-source stream replaces an unconsumed decoded picture with the latest complete picture. Compound streams still synchronize the tiles.
 

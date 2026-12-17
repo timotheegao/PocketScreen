@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 #if os(iOS)
 import CoreTelephony
@@ -125,6 +126,15 @@ struct AppleMediaNetworkProfile: Sendable, Equatable {
         default:
             return false
         }
+    }
+
+    static func isTailscaleHost(_ host: String) -> Bool {
+        if isTailscaleDNSHost(host) { return true }
+        let name = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        if let ip = IPv4Address(name)?.rawValue {
+            return ip[0] == 100 && (64...127).contains(ip[1])
+        }
+        return IPv6Address(name)?.rawValue.starts(with: [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) == true
     }
 
     static func isTailscaleDNSHost(_ host: String) -> Bool {

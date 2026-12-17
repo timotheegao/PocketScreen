@@ -1,4 +1,5 @@
 import SwiftUI
+import OSLog
 import CoreImage
 import CoreVideo
 import RFBProtocol
@@ -3829,7 +3830,7 @@ public final class VNCSession {
         standard.enableHighPerformanceMode = false
         guard reconnect(with: standard) else { return false }
         highPerformanceFallbackReason = reason
-        logger.warning("Continuing in Standard: \(reason)")
+        logger.logger.notice("Media fallback ClientInit=0x81 reason=\(reason, privacy: .public)")
         return true
     }
 
@@ -3848,9 +3849,14 @@ public final class VNCSession {
 
     /// Only present during a negotiated, silent UDP startup on live TCP.
     public func silentUDPProbeStart() async -> ContinuousClock.Instant? {
+        await silentUDPProbe()?.start
+    }
+
+    /// Include the negotiated route so the viewer can budget for relay latency.
+    public func silentUDPProbe() async -> (start: ContinuousClock.Instant, isTailscale: Bool)? {
         guard let transportSession else { return nil }
-        let start = await transportSession.silentUDPProbeStart
-        return self.transportSession === transportSession ? start : nil
+        let probe = await transportSession.silentUDPProbe
+        return self.transportSession === transportSession ? probe : nil
     }
 
     public func startupProgress() async -> (
@@ -3899,6 +3905,7 @@ public final class VNCSession {
             appleMediaTilesPerFrameOverride:
                 appleMediaTilesPerFrameOverride,
             appleMediaBandwidthProfile: configuration.highPerformanceBandwidth,
+            usesTailscaleRoute: configuration.usesTailscaleRoute,
             fullBandwidthPixelLimit: configuration.fullBandwidthPixelLimit,
             serverRendersCursor: cursorRendering == .server,
             connection: customConnection,
