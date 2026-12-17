@@ -6,6 +6,7 @@ import NIOTLS
 import NIOTransportServices
 import RFBProtocol
 import Security
+import Synchronization
 
 public enum NetworkPathInterfaceKind: Sendable, Equatable {
     case cellular
@@ -46,6 +47,33 @@ public actor TCPConnection: RFBConnection {
     private let port: UInt16
     private let log = VNCLogger(category: "TCPConnection")
     private var channel: Channel?
+    private var pendingDial: PendingDial?
+
+    /// The bootstrap future only resolves *after* connect. Capture its channel
+    /// during initialization so close() can interrupt a pending TCP handshake.
+    private final class PendingDial: Sendable {
+        private let state = Mutex((channel: Optional<Channel>.none, cancelled: false))
+
+        var channel: Channel? { state.withLock { $0.channel } }
+
+        func register(_ channel: Channel) -> Bool {
+            state.withLock {
+                guard !$0.cancelled else { return false }
+                $0.channel = channel
+                return true
+            }
+        }
+
+        func cancel() {
+            let channel = state.withLock { state in
+                state.cancelled = true
+                defer { state.channel = nil }
+                return state.channel
+            }
+            channel?.close(promise: nil)
+        }
+    }
+
     private var inboundHandler: InboundByteStreamHandler?
     private var inboundQueue: InboundByteQueue?
     private var disconnectHandler: (@Sendable (VNCProtocolError) -> Void)?
@@ -92,6 +120,7 @@ public actor TCPConnection: RFBConnection {
     private let dialRetryBackoffNanos: UInt64
     private let connectTimeoutSeconds: Int
     private let keepalive: KeepaliveSettings
+    private let configureParameters: @Sendable (NWParameters) -> Void
 
     /// TCP keepalive tuning.
     ///
@@ -131,7 +160,7 @@ public actor TCPConnection: RFBConnection {
             host: host, port: port,
             maxDialAttempts: maxDialAttempts,
             dialRetryBackoffNanos: 1_000_000_000,
-            connectTimeoutSeconds: 10)
+            connectTimeoutSeconds: 9)
     }
 
     init(
@@ -141,6 +170,7 @@ public actor TCPConnection: RFBConnection {
         dialRetryBackoffNanos: UInt64,
         connectTimeoutSeconds: Int,
         keepalive: KeepaliveSettings = KeepaliveSettings(),
+        configureParameters: @escaping @Sendable (NWParameters) -> Void = { _ in },
         socksProxyResolver: @escaping @Sendable (String, UInt16) -> SOCKS5ProxyEndpoint? = {
             SystemSOCKSProxy.endpoint(forHost: $0, port: $1)
         }
@@ -151,11 +181,12 @@ public actor TCPConnection: RFBConnection {
         self.dialRetryBackoffNanos = dialRetryBackoffNanos
         self.connectTimeoutSeconds = max(1, connectTimeoutSeconds)
         self.keepalive = keepalive
+        self.configureParameters = configureParameters
         self.socksProxyResolver = socksProxyResolver
     }
 
     public func connect() async throws {
-        guard channel == nil else { return }
+        guard channel == nil, pendingDial == nil else { return }
         isClosing = false
         lastReceivedByte = nil
         receiveBuffer.removeAll(keepingCapacity: true)
@@ -168,9 +199,11 @@ public actor TCPConnection: RFBConnection {
         for attempt in 1...maxDialAttempts {
             let attemptStart = DispatchTime.now().uptimeNanoseconds
             do {
+                try Task.checkCancellation()
                 try await dialOnce()
                 return
             } catch {
+                guard !isClosing, !Task.isCancelled else { throw CancellationError() }
                 // Elapsed time discriminates failure modes: ~instant means
                 // refused/unroutable, ~connectTimeout means the dial sat in
                 // Network.framework's .waiting (cold DNS or path not ready).
@@ -212,6 +245,10 @@ public actor TCPConnection: RFBConnection {
     /// share a read with the CONNECT reply (kitknox/rootshell#738), so a proxied
     /// dial turns it off and negotiates through `receiveBuffer` instead.
     private func dial(through proxy: SOCKS5ProxyEndpoint?) async throws {
+        guard !isClosing, !Task.isCancelled else { throw CancellationError() }
+        let dial = PendingDial()
+        pendingDial = dial
+        defer { pendingDial = nil }
         let handler = InboundByteStreamHandler { [weak self] error in
             Task { await self?.notifyUnexpectedDisconnect(error) }
         }
@@ -232,27 +269,40 @@ public actor TCPConnection: RFBConnection {
             // a paused renderer also stops draining the kernel socket.
             .channelOption(ChannelOptions.autoRead, value: false)
             .channelOption(NIOTSChannelOptions.allowLocalEndpointReuse, value: true)
-            .configureNWParameters { [bypassesSystemProxy = proxy != nil] parameters in
+            .configureNWParameters { [bypassesSystemProxy = proxy != nil, configureParameters] parameters in
                 parameters.serviceClass = .responsiveData
                 if bypassesSystemProxy { parameters.preferNoProxies = true }
+                configureParameters(parameters)
             }
             .channelInitializer { channel in
-                channel.pipeline.addHandler(handler)
+                guard dial.register(channel) else {
+                    return channel.eventLoop.makeFailedFuture(CancellationError())
+                }
+                return channel.pipeline.addHandler(handler)
             }
 
         let route = proxy.map { " via SOCKS5 proxy \($0.host):\($0.port)" } ?? ""
         log.info("Connecting to \(host):\(port)\(route)")
         let connectedChannel: Channel
         do {
-            connectedChannel = try await bootstrap
-                .connect(host: proxy?.host ?? host, port: Int(proxy?.port ?? port))
-                .get()
+            connectedChannel = try await withTaskCancellationHandler {
+                try await bootstrap.connect(host: proxy?.host ?? host, port: Int(proxy?.port ?? port)).get()
+            } onCancel: {
+                handler.stopReportingDisconnect()
+                dial.cancel()
+            }
         } catch {
             let protocolError = VNCProtocolError.ioError(
                 "Connection failed: \(error.localizedDescription)")
             handler.finish(throwing: protocolError)
             throw protocolError
         }
+        guard !isClosing, !Task.isCancelled else {
+            handler.stopReportingDisconnect()
+            try? await connectedChannel.close().get()
+            throw CancellationError()
+        }
+        pendingDial = nil
         channel = connectedChannel
         inboundHandler = handler
         inboundQueue = handler.queue
@@ -277,13 +327,19 @@ public actor TCPConnection: RFBConnection {
                     "SOCKS5 proxy \(proxy.host):\(proxy.port): \(reason)")
             }
         }
+        guard !isClosing, !Task.isCancelled else {
+            await close()
+            throw CancellationError()
+        }
         connected = true
         // Both of these populate the caches above as a side effect, which
         // is the point: the teardown summary runs after the channel is
         // dead and needs a value captured while it was not.
         let pathDescription = await pathCharacteristics()
             .map { String(describing: $0.interface) } ?? "unknown"
+        guard !isClosing else { throw CancellationError() }
         let peerDescription = await remoteEndpointHost() ?? "unknown"
+        guard !isClosing else { throw CancellationError() }
         log.info(
             "Connected to \(host):\(port)\(route) "
                 + "(keepalive idle=\(keepalive.idleSeconds)s "
@@ -421,6 +477,7 @@ public actor TCPConnection: RFBConnection {
 
     public func close() async {
         isClosing = true
+        pendingDial?.cancel()
         log.info("Closing connection to \(host):\(port)")
         if let channel {
             try? await channel.close().get()
@@ -441,6 +498,12 @@ public actor TCPConnection: RFBConnection {
     }
 
     public var isConnected: Bool { connected }
+
+    /// Inspect a pending handshake without waiting for the bootstrap future.
+    func pendingNetworkConnection() async -> NWConnection? {
+        guard let channel = pendingDial?.channel else { return nil }
+        return try? await channel.getOption(NIOTSChannelOptions.connection).get()
+    }
 
     public func setDisconnectHandler(
         _ handler: (@Sendable (VNCProtocolError) -> Void)?

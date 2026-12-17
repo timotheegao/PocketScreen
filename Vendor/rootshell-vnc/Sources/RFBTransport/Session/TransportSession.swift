@@ -558,9 +558,6 @@ public actor TransportSession {
     /// only after the server proves it is an Apple RFB 3.889 endpoint.
     private let requestedAppleMediaStream: Bool
     private var requestAppleMediaStream = false
-    private var switchedToStandardFramebuffer = false
-    private var handlingMediaStreamOffer = false
-    private var framebufferSwitchWaiter: CheckedContinuation<Void, Never>?
     /// Legacy direct-transport switch for disabling adaptive rate control. The
     /// public Full Quality mode never enters the lossy media path at all.
     private var appleMediaNetworkProfile: AppleMediaNetworkProfile = .unknown
@@ -1647,7 +1644,7 @@ public actor TransportSession {
             .sorted { $0.bytes > $1.bytes }
 
         return TransportStatistics(
-            isHighPerformanceMode: acceptedAppleMediaStream && !switchedToStandardFramebuffer,
+            isHighPerformanceMode: acceptedAppleMediaStream,
             mediaBytesReceived: appleRCTLTotalBytesReceived,
             mediaPacketsReceived: mediaPackets,
             audioPacketsReceived: UInt64(appleRCTLAudioPacketsReceived),
@@ -1735,33 +1732,6 @@ public actor TransportSession {
         _ sink: (@Sendable ([(FramebufferRect, Data)]) -> Bool)?
     ) {
         framebufferUpdateSink = sink
-    }
-
-    /// Switch encodings on the existing RFB connection. A media stream may
-    /// already have installed TCP encryption; retain its record framing and keys.
-    package func useStandardFramebuffer() async throws {
-        if handlingMediaStreamOffer {
-            // The offer may be switching the TCP stream to encryption. Wait
-            // for its answer before writing the replacement encoding list.
-            await withCheckedContinuation { framebufferSwitchWaiter = $0 }
-        }
-        guard requestAppleMediaStream, handshakeComplete, !isDisconnecting else { return }
-        switchedToStandardFramebuffer = true
-        requestAppleMediaStream = false
-        sentAppleMediaAutoFrameUpdate = false
-        let encodings = Self.suppressingCursorShapes([
-            .appleMultiVariantScreenshare, .zrle, .zlib, .copyRect, .raw,
-            .desktopSize, .extendedDesktopSize, .unknown(1105), .unknown(1104),
-            .unknown(1100), .cursor,
-        ], when: serverRendersCursor)
-
-        var request = ClientMessage.setEncodings(encodings).serialize()
-        request.append(ClientMessage.framebufferUpdateRequest(
-            incremental: false, x: 0, y: 0, width: fbWidth, height: fbHeight).serialize())
-        try await sendClientPayload(request)
-        if fbWidth == 0 || fbHeight == 0 { fullFramebufferRequestPending = true }
-        await stopAppleMediaUDP()
-        log.info("Requested Standard framebuffer on the existing RFB connection")
     }
 
     /// Request a framebuffer update from the server.
@@ -2874,7 +2844,7 @@ public actor TransportSession {
                 + "controlBytesIn=\(controlChannelBytesReceived) "
                 + "controlBytesOut=\(controlChannelBytesSent) "
                 + "sinceVideoRTP=\(Self.format(Self.secondsSince(appleMediaLastVideoIngestNanos, now: now))) "
-                + "highPerformance=\(acceptedAppleMediaStream && !switchedToStandardFramebuffer) "
+                + "highPerformance=\(acceptedAppleMediaStream) "
                 + "videoSources=\(appleMediaVideoSSRCChannels.count) "
                 + "interface=\(interface)")
     }
@@ -4254,7 +4224,7 @@ public actor TransportSession {
     }
 
     private func sendAppleMediaInitialSetDisplayIfNeeded() async throws {
-        guard !switchedToStandardFramebuffer, !sentAppleMediaInitialSetDisplay else { return }
+        guard !sentAppleMediaInitialSetDisplay else { return }
         if requestsVirtualDisplays {
             sentAppleMediaInitialSetDisplay = true
             return
@@ -4422,7 +4392,7 @@ public actor TransportSession {
     }
 
     private func sendAppleMediaAutoFrameUpdateIfNeeded() async throws {
-        guard !switchedToStandardFramebuffer, !sentAppleMediaAutoFrameUpdate else { return }
+        guard !sentAppleMediaAutoFrameUpdate else { return }
         sentAppleMediaAutoFrameUpdate = true
         // The interval is a max-fps cap (0 = uncapped, 16 ≈ 62 fps); frame
         // delivery is change-gated regardless, so it does not affect idle bitrate.
@@ -5185,10 +5155,6 @@ public actor TransportSession {
                         if try await handleAppleMediaServerControlIfPresent(record.payload) {
                             continue
                         }
-                        if switchedToStandardFramebuffer {
-                            try await ingestFallbackFramebufferPayload(record.payload)
-                            continue
-                        }
                         let isAVCMediaRecord = findAppleAVCMediaMessage(
                             in: record.payload) != nil
                         _ = try await handleAppleAVCServerMediaMessageIfPresent(record.payload)
@@ -5225,10 +5191,6 @@ public actor TransportSession {
                         plaintextPrefix = Data(plaintext.prefix(64))
                         decryptError = describeAppleMediaPlaintext(plaintext)
                         if try await handleAppleMediaServerControlIfPresent(plaintext) {
-                            continue
-                        }
-                        if switchedToStandardFramebuffer {
-                            try await ingestFallbackFramebufferPayload(plaintext)
                             continue
                         }
                         let isAVCMediaRecord = findAppleAVCMediaMessage(
@@ -5285,14 +5247,6 @@ public actor TransportSession {
 
         if drainedAppleMediaControlBytes <= 4096 {
             log.debug("Drained Apple media TCP control stream chunk \(chunk.count) bytes")
-        }
-    }
-
-    private func ingestFallbackFramebufferPayload(_ payload: Data) async throws {
-        // An encrypted frame can span records. Continuation bytes are opaque
-        // to the media scanner, including bytes that look like AVC messages.
-        if !appleDecryptedRFBBuffer.isEmpty || appleRFBServerMessageOffset(in: payload) == 0 {
-            try await ingestAppleDecryptedRFBPayload(payload)
         }
     }
 
@@ -5625,17 +5579,10 @@ public actor TransportSession {
     }
 
     private func handleAppleMediaStreamOfferPayload(_ offerData: Data) async throws {
-        guard !switchedToStandardFramebuffer else { return }
         if virtualDisplayReleaseRequested {
             // Not a stream to set up: the offer only confirms the request.
             finishVirtualDisplayRelease(confirmed: true)
             return
-        }
-        handlingMediaStreamOffer = true
-        defer {
-            handlingMediaStreamOffer = false
-            framebufferSwitchWaiter?.resume()
-            framebufferSwitchWaiter = nil
         }
         var offerReader = MessageReader(data: offerData)
         let offer = try AppleMediaStreamOffer(reader: &offerReader)
@@ -5654,6 +5601,7 @@ public actor TransportSession {
         }
         try configureAppleMediaComCryptionIfPresent(offer.rawPayload)
         try await configureAppleMediaUDP(for: offer)
+        guard canStartAppleMediaUDP else { return }
         publishAppleMediaStreamOffer(offer)
         let actions = stateMachine.handle(event: .receivedMediaStreamOffer(offer))
         try await executeActions(actions)
@@ -6457,7 +6405,7 @@ public actor TransportSession {
     /// is the recovery of last resort when the initial bootstrap was damaged
     /// on a server that never re-sends an IDR for FIR.
     public func restartAppleMediaStream() async {
-        guard !switchedToStandardFramebuffer, sentAppleMediaStreamConfiguration else { return }
+        guard sentAppleMediaStreamConfiguration else { return }
         do {
             // Must go through the payload dispatcher, not the raw channel.
             // Once the media stream is accepted the control channel carries
@@ -6476,7 +6424,7 @@ public actor TransportSession {
     }
 
     private func sendAppleMediaServerConfigurationIfNeeded() async throws {
-        guard !switchedToStandardFramebuffer, !sentAppleMediaServerConfiguration else { return }
+        guard !sentAppleMediaServerConfiguration else { return }
 
         // Pin the mode before building either offer. Later geometry changes
         // cannot silently change the RTP format or the rate controller.
@@ -6724,7 +6672,6 @@ public actor TransportSession {
 
         // No 1103 offer preceded this: password-only Macs and servers that
         // skip the 1103 exchange (wayshare) enter High Performance here.
-        guard !switchedToStandardFramebuffer else { return true }
         let entersThroughMessageOne = !acceptedAppleMediaStream
 
         guard let transition = appleMediaGenerationTracker.beginMessageOne() else {
@@ -6755,7 +6702,7 @@ public actor TransportSession {
         let bindings = ports.map { AppleMediaUDPBinding(localPort: $0, remotePort: $0) }
         log.debug("Server AVC media type-1 offered UDP ports \(ports); opening symmetric sockets")
         await openAppleMediaUDPOrReportUnavailable(bindings: bindings)
-        guard !switchedToStandardFramebuffer else { return true }
+        guard canStartAppleMediaUDP else { return true }
 
         if entersThroughMessageOne {
             // Keyed Apple authentication publishes an earlier encoding-1103
@@ -6917,11 +6864,16 @@ public actor TransportSession {
         return ports
     }
 
+    private var canStartAppleMediaUDP: Bool {
+        !disconnectRequested && !isDisconnecting && !terminalDisconnectHandled && !Task.isCancelled
+    }
+
     /// Media sockets only accumulate until teardown: the 1103 offer and the
     /// type-1 port message announce ports in either order, and closing a socket
     /// the server still targets leaves video sent to an unreachable port.
     private func startAppleMediaStreamUDPIfNeeded(bindings: [AppleMediaUDPBinding]) async throws {
         for binding in bindings where !appleMediaUDPBindings.contains(binding) {
+            guard canStartAppleMediaUDP else { return }
             // Claim before suspending so a reentrant call cannot open it twice.
             appleMediaUDPBindings.append(binding)
             do {
@@ -6941,6 +6893,7 @@ public actor TransportSession {
         do {
             try await startAppleMediaStreamUDPIfNeeded(bindings: bindings)
         } catch {
+            guard canStartAppleMediaUDP else { return }
             reportAppleMediaUnavailable(
                 "media socket failed: \(error.localizedDescription)")
         }
@@ -7021,12 +6974,23 @@ public actor TransportSession {
                 enableReusePort: true
             )
         }
-        try await channel.start()
-        // Must leave before this returns: the caller answers the offer next,
-        // and server media that reaches a NAT first takes the port mapping.
-        try? await channel.send(Self.appleMediaUDPKeepaliveDatagram)
+        // Teardown can run at any suspension, including inside the descriptor
+        // provider. Publish the socket and its receive task together.
+        let actualPort: UInt16
+        do {
+            guard canStartAppleMediaUDP else { throw CancellationError() }
+            try await channel.start()
+            guard canStartAppleMediaUDP else { throw CancellationError() }
+            // Establish the NAT mapping before answering the offer.
+            try? await channel.send(Self.appleMediaUDPKeepaliveDatagram)
+            guard canStartAppleMediaUDP else { throw CancellationError() }
+            actualPort = await channel.localPort ?? binding.localPort ?? 0
+            guard canStartAppleMediaUDP else { throw CancellationError() }
+        } catch {
+            await channel.close()
+            throw error
+        }
         udpChannels.append(channel)
-        let actualPort = await channel.localPort ?? binding.localPort ?? 0
         continuation?.yield(.appleMediaUDPStarted(localPort: actualPort))
         log.debug("Started Apple media UDP localPort=\(actualPort) remotePort=\(binding.remotePort)")
 

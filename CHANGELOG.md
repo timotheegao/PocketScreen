@@ -2,6 +2,11 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 13
+
+- Reconnect in Standard with fresh encryption keys when the Mac locks or High Performance video stalls. On Tailscale, switch after six seconds without a first picture.
+- Cancel pending connections promptly and skip the relay retry delay on local routes.
+
 ## 1.3 · Build 12
 
 - Retry once when the first connection stalls before the Mac answers. Give large first screen updates more time while data is arriving.

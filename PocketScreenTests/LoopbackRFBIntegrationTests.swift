@@ -1,19 +1,17 @@
-import RFBTransport
-import UIKit
 import CoreGraphics
 import Foundation
+import Network
 import RFBProtocol
+@testable import RFBTransport
+import Synchronization
 import Testing
+import UIKit
 @testable import PocketScreen
 
 @MainActor
 struct LoopbackRFBIntegrationTests {
     @Test func first5KPictureSurvivesDisplayWakeAndSlowTCP() async throws {
-        let banner = [ProtocolVersion.v3_8.wireBytes()]
-        let server = try LoopbackRFBServer(scripts: [
-            .init(fragments: banner, roundTripDelay: 0.4),
-            .init(fragments: banner, servesDesktop: true, roundTripDelay: 0.4, slow5KFrame: true)
-        ])
+        let server = try LoopbackRFBServer(scripts: [.apple(delay: 0.4), .apple(.slow5K, delay: 0.4)])
         let (client, profile) = startupSession(server, standard: true, pictureBudget: .seconds(10))
         defer { client.disconnect() }
         let start = ContinuousClock.now
@@ -21,16 +19,15 @@ struct LoopbackRFBIntegrationTests {
         try await waitUntil(budget: .seconds(26)) { client.isInputReady }
         #expect(start.duration(to: .now) > .seconds(16))
         #expect(client.framebufferSize == CGSize(width: 5120, height: 2880))
+        #expect(client.diagnostics?.securityType == 33 && client.allowsSavedPasswordEntry)
+        #expect(server.clientInits == [0x81])
         #expect(client.presentation.path == .standard)
         #expect(client.state == .connected && server.authenticationCount == 1 && server.connectionCount == 2)
     }
 
     @Test func retriesTheSilentInitialSocketBeforeReadingCredentials() async throws {
-        let banner = [ProtocolVersion.v3_8.wireBytes()]
         let server = try LoopbackRFBServer(scripts: [
-            .init(fragments: [], silentGreeting: true),
-            .init(fragments: banner),
-            .init(fragments: banner, servesDesktop: true)
+            .init(fragments: [], silentGreeting: true), .apple(), .apple(.tiled)
         ])
         let (client, profile) = startupSession(server, standard: true)
         defer { client.disconnect() }
@@ -66,23 +63,220 @@ struct LoopbackRFBIntegrationTests {
         }
     }
 
-    @Test func udpBlackholeFallsBackOnTheAuthenticatedSocket() async throws {
-        let banner = [ProtocolVersion.apple.wireBytes()]
-        let server = try LoopbackRFBServer(scripts: [
-            .init(fragments: banner, version: .apple, securityTypes: [2]),
-            .init(fragments: banner, version: .apple, securityTypes: [2], servesDesktop: true, blackholeMedia: true)
-        ])
+    @Test func udpBlackholeReconnectsWithFreshKeysAndStreamsIncrementalFrames() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .apple(.blackholeMedia), .apple(.tiled)])
+        let (client, profile) = startupSession(server, standard: false)
+        defer { client.disconnect() }
+        var reads = 0
+        try await client.connect(to: profile) { reads += 1; return "fixture" }
+        let start = ContinuousClock.now
+        let generation = client.attemptGeneration
+        try await waitUntil { server.didReceiveMediaAnswer }
+        #expect(server.offeredUDPPort != nil)
+        #expect(server.advertisedEncodings.first?.contains(1010) == true)
+        try await waitUntil(budget: .seconds(9)) {
+            #expect(client.state == .connected || client.state == .reconnecting(toStandard: true))
+            return client.isInputReady && server.requestedUpdates.count >= 4
+        }
+        #expect(start.duration(to: .now) < .seconds(9))
+        #expect(client.attemptGeneration == generation + 1 && reads == 1)
+        #expect(client.state == .connected && client.presentation.path == .standard)
+        #expect(client.diagnostics?.securityType == 33 && client.allowsSavedPasswordEntry)
+        #expect(server.clientInits == [0xc1, 0x81])
+        #expect(server.advertisedEncodings.last?.first == 1011)
+        #expect(server.advertisedEncodings.last?.contains(1010) == false)
+        #expect(server.connectionCount == 3 && server.authenticationCount == 2)
+        #expect(server.requestedUpdates.prefix(4) == [false, true, true, true])
+        let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
+        #expect(stats.framebufferRectCount >= 962 && stats.framebufferUpdateCount >= 3)
+        try await waitUntil {
+            guard let image = client.snapshot, let red = rgb(image, x: 0, y: 0),
+                  let green = rgb(image, x: 1, y: 0) else { return false }
+            return red[0] > 240 && green[1] > 240
+        }
+        client.tapKey(0xff0d)
+        try await waitUntil { server.observedInputs.contains(.key(false, 0xff0d)) }
+
+        let viewport = CGSize(width: 700, height: 390)
+        let target = try #require(MatchClientViewport.target(for: viewport))
+        client.updateViewport(viewport, scene: nil)
+        client.confirmVisibleDesktop()
+        try await waitUntil { server.observedInputs.contains(.resize(target.pixelWidth, target.pixelHeight)) }
+        client.disconnect()
+        try await waitUntil(budget: .seconds(1)) { server.didReleaseDisplay && server.closedCount == 3 }
+    }
+
+    @Test func lockBeforeMediaKeyImmediatelyReconnectsAndBootstrapsDCT() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .apple(.lockedBeforeKey), .apple(.dct)])
         let (client, profile) = startupSession(server, standard: false)
         defer { client.disconnect() }
         try await client.connect(to: profile) { "fixture" }
-        try await waitUntil { server.didReceiveMediaAnswer }
-        #expect(server.advertisedEncodings.first?.contains(1010) == true)
-        try await waitUntil(budget: .seconds(15)) { client.isInputReady }
-        #expect(client.state == .connected && client.presentation.path == .standard)
-        #expect(server.advertisedEncodings.last?.first == 1011)
-        #expect(server.connectionCount == 2 && server.authenticationCount == 1)
-        client.tapKey(0xff0d)
-        try await waitUntil { server.observedInputs.contains(.key(false, 0xff0d)) }
+        try await waitUntil(budget: .seconds(4)) { client.isInputReady }
+        #expect(server.clientInits == [0xc1, 0x81] && !server.didReceiveMediaAnswer)
+        #expect(server.autoUpdateCount == 1 && server.requestedUpdates.prefix(2) == [false, false])
+        #expect(client.presentation.path == .standard && client.allowsSavedPasswordEntry)
+        let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
+        #expect(stats.framebufferRectCount >= 321)
+        let image = try #require(client.snapshot)
+        #expect(rgb(image, x: 159, y: 127) == [255, 255, 255])
+    }
+
+    @Test func stalledMediaOfferFallsBackBeforeKey() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .apple(.silentMedia), .apple(.tiled)])
+        let (client, profile) = startupSession(server, standard: false)
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil(budget: .seconds(9)) { client.isInputReady }
+        #expect(server.clientInits == [0xc1, 0x81] && !server.didReceiveMediaAnswer)
+        #expect(client.presentation.path == .standard && client.allowsSavedPasswordEntry)
+    }
+
+    @Test func establishRetriesSilentOrResetBeforeGreetingOnlyOnce() async throws {
+        for silent in [false, true] {
+            let server = try LoopbackRFBServer(scripts: [
+                .apple(), .init(fragments: [], silentGreeting: silent, closeBeforeGreeting: !silent), .apple(.tiled)
+            ])
+            let (client, profile) = startupSession(server, standard: true)
+            defer { client.disconnect() }
+            var reads = 0
+            let start = ContinuousClock.now
+            try await client.connect(to: profile) { reads += 1; return "fixture" }
+            try await waitUntil { client.isInputReady }
+            #expect(start.duration(to: .now) >= (silent ? .seconds(10) : .seconds(1)))
+            #expect(reads == 1 && server.connectionCount == 3 && server.authenticationCount == 1)
+            #expect(client.allowsSavedPasswordEntry)
+        }
+    }
+
+    @Test func establishNeverRetriesAfterGreeting() async throws {
+        let server = try LoopbackRFBServer(scripts: [
+            .apple(), .init(fragments: [ProtocolVersion.apple.wireBytes()], version: .apple, closeAfterGreeting: true)
+        ])
+        let (client, profile) = startupSession(server, standard: true)
+        let start = ContinuousClock.now
+        await #expect(throws: SessionError.unreachable) { try await client.connect(to: profile) { "fixture" } }
+        #expect(start.duration(to: .now) < RFBPreflightClient.retryBackoff)
+        #expect(server.connectionCount == 2 && server.authenticationCount == 0)
+    }
+
+    @Test func lanOnlyFailureDoesNotWaitForRelayBackoff() async throws {
+        let server = try LoopbackRFBServer(scripts: [.init(fragments: [], closeBeforeGreeting: true)])
+        var profile = MacProfile(name: "Loopback", username: "fixture")
+        profile.lanHost = "127.0.0.1"
+        profile.lanPort = server.port
+        profile.routePreference = .lanOnly
+        let client = RootshellSessionClient()
+        let start = ContinuousClock.now
+        await #expect(throws: SessionError.unreachable) {
+            try await client.connect(to: profile) { Issue.record("Unexpected credentials"); return "fixture" }
+        }
+        #expect(start.duration(to: .now) < .milliseconds(500))
+        #expect(server.connectionCount == 1)
+    }
+
+    @Test func cancellationDuringGreetingBackoffStopsWithoutAlert() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .init(fragments: [], closeBeforeGreeting: true)])
+        let (client, profile) = startupSession(server, standard: true)
+        let task = Task { try await client.connect(to: profile) { "fixture" } }
+        defer { task.cancel() }
+        try await waitUntil { server.closedCount == 2 }
+        try await Task.sleep(for: .milliseconds(100))
+        let start = ContinuousClock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(start.duration(to: .now) < .milliseconds(500))
+        try await Task.sleep(for: RFBPreflightClient.retryBackoff)
+        #expect(client.state == .disconnected && client.termination == .user)
+        #expect(server.connectionCount == 2 && server.closedCount == 2)
+    }
+
+    @Test func cancellationInterruptsPendingTCPDial() async throws {
+        // A silent TLS peer holds the real NIOTS bootstrap in .preparing,
+        // the same pending connect future as a dropped SYN. This stays on
+        // loopback even when a system tunnel accepts all outbound SYNs.
+        for cancelTask in [false, true] {
+            let server = try LoopbackRFBServer(scripts: [.init(fragments: [], silentTLS: true)])
+            let tcp = TCPConnection(
+                host: "127.0.0.1", port: server.port, maxDialAttempts: 1,
+                dialRetryBackoffNanos: 0, connectTimeoutSeconds: 9,
+                configureParameters: { $0.defaultProtocolStack.applicationProtocols.insert(NWProtocolTLS.Options(), at: 0) },
+                socksProxyResolver: { _, _ in nil })
+            let notified = Mutex(false)
+            await tcp.setDisconnectHandler { _ in notified.withLock { $0 = true } }
+            let task = Task { try await tcp.connect() }
+            defer { task.cancel() }
+            try await waitUntil { server.connectionCount == 1 }
+            let connection = try #require(await tcp.pendingNetworkConnection())
+            try #require(connection.state == .preparing)
+            #expect(await !tcp.isConnected)
+            let start = ContinuousClock.now
+            if cancelTask { task.cancel() } else { await tcp.close() }
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(start.duration(to: .now) < .milliseconds(500))
+            try await waitUntil(budget: .milliseconds(500)) {
+                connection.state == .cancelled && server.closedCount == 1
+            }
+            #expect(start.duration(to: .now) < .milliseconds(500))
+            #expect(await !tcp.isConnected)
+            #expect(!notified.withLock { $0 })
+        }
+    }
+
+    @Test func disconnectClosesUDPDescriptorReturnedAfterMediaTeardown() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(.blackholeMedia)])
+        let pending = Mutex<(Int32, CheckedContinuation<Void, Never>)?>(nil)
+        let transport = TransportSession(
+            host: "127.0.0.1", port: server.port, password: "fixture", username: "fixture",
+            preferredEncodings: [.appleH264, .mediaStreamOffer, .raw],
+            datagramProvider: { _, port, _ in
+                let fd = socket(AF_INET, SOCK_DGRAM, 0)
+                guard fd >= 0 else { throw LoopbackRFBServer.Fault.system(errno) }
+                var peer = sockaddr_in()
+                peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                peer.sin_family = sa_family_t(AF_INET)
+                peer.sin_port = port.bigEndian
+                peer.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let connected = withUnsafePointer(to: &peer) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+                guard connected else {
+                    let code = errno
+                    Darwin.close(fd)
+                    throw LoopbackRFBServer.Fault.system(code)
+                }
+                // Suspend the second binding, announced by encrypted AVC message one.
+                if port == server.offeredUDPPort {
+                    await withCheckedContinuation { continuation in
+                        pending.withLock { $0 = (fd, continuation) }
+                    }
+                }
+                return fd
+            }, securityPolicy: .macAuthentication)
+        try await transport.connect()
+        try await waitUntil { pending.withLock { $0 != nil } }
+        let (fd, resume) = try #require(pending.withLock { $0 })
+        await transport.disconnect()
+        resume.resume()
+        try await waitUntil(budget: .milliseconds(500)) {
+            fcntl(fd, F_GETFD) == -1 && errno == EBADF && server.closedCount == 1
+        }
+        #expect(!server.didReceiveMediaAnswer)
+    }
+
+    @Test func cancellationDuringEncryptedFirstPictureWaitClosesImmediately() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .apple(.silentStandard)])
+        let (client, profile) = startupSession(server, standard: true)
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { !server.requestedUpdates.isEmpty && client.allowsSavedPasswordEntry }
+        #expect(client.state == .connected && !client.isInputReady)
+        let start = ContinuousClock.now
+        client.disconnect()
+        try await waitUntil(budget: .milliseconds(500)) { server.closedCount == 2 }
+        #expect(start.duration(to: .now) < .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(client.state == .disconnected && client.termination == .user && client.diagnostics == nil)
     }
 
     private func startupSession(
@@ -96,10 +290,6 @@ struct LoopbackRFBIntegrationTests {
         profile.performanceMode = standard ? .standard : .autoHighPerformance
         let routes = RouteOrchestrator(probe: { endpoint, deadline in
             try await RFBPreflightClient().probe(endpoint, deadline: probeBudget.map { .now + $0 } ?? deadline)
-        }, select: { offer, _ in
-            if offer.types == [.vncAuthentication] { return .vncAuthentication }
-            guard offer.types == [.none] else { throw SessionError.unsupportedSecurity }
-            return .none
         })
         return (RootshellSessionClient(routes: routes, firstPictureTimeout: pictureBudget), profile)
     }
@@ -459,12 +649,13 @@ struct LoopbackRFBIntegrationTests {
         return (server, client, profile)
     }
 
-    private func waitUntil(budget: Duration = .seconds(6), _ condition: () -> Bool) async throws {
+    private func waitUntil(budget: Duration = .seconds(6), sourceLocation: SourceLocation = #_sourceLocation,
+                           _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + budget
         while !condition() && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
-        try #require(condition())
+        try #require(condition(), sourceLocation: sourceLocation)
     }
 
     private func rgb(_ image: CGImage, x: Int, y: Int) -> [UInt8]? {

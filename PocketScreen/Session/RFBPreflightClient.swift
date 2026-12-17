@@ -39,7 +39,7 @@ struct RFBPreflightClient: Sendable {
         let greeting = Greeting()
         do {
             return try await probeOnce(endpoint, deadline: deadline, greeting: greeting)
-        } catch let error as SessionError where !greeting.received.withLock({ $0 })
+        } catch let error as SessionError where endpoint.kind == .tailscale && !greeting.received.withLock({ $0 })
             && (error == .timeout || error == .unreachable) && budget > .zero {
             try await Task.sleep(for: Self.retryBackoff)
             var offer = try await probeOnce(endpoint, deadline: .now + budget, greeting: greeting)

@@ -3817,39 +3817,16 @@ public final class VNCSession {
         return fallBackToStandard(reason: reason)
     }
 
-    /// Return to TCP framebuffer updates while preserving RFB authentication.
-    @discardableResult
-    public func useStandardFramebufferOnCurrentConnection() -> Bool {
-        guard connectionState.isConnected, configuration.videoQualityMode == .adaptive,
-              diagnostics.clientVersion?.isApple == true, let transport = transportSession else { return false }
-        configuration.videoQualityMode = .standard
-        configuration.enableHighPerformanceMode = false
-        isHighPerformanceMode = false
-        diagnostics.isHighPerformanceMode = false
-        activeVideoBandwidth = nil
-        if transportPicture == .video { transportPicture = nil }
-        invalidateVideoBandCoalescers()
-        videoStreamManager?.stopStream()
-        videoStreamManager = nil
-        secondaryVideoStreamManager?.stopStream()
-        secondaryVideoStreamManager = nil
-        stopRemoteAudio()
-        appleMediaPlaybackSynchronizer = nil
-        Task { [weak self] in
-            do {
-                try await transport.useStandardFramebuffer()
-            } catch {
-                guard self?.transportSession === transport else { return }
-                let failure = (error as? VNCProtocolError) ?? .ioError(error.localizedDescription)
-                await transport.terminateFromSessionConsumer(failure, origin: "framebuffer fallback")
-            }
-        }
-        return true
-    }
-
+    /// Leave High Performance for this session and reconnect in Standard,
+    /// keeping the display sizing. Returns whether the fallback started.
     @discardableResult
     private func fallBackToStandard(reason: String) -> Bool {
-        guard useStandardFramebufferOnCurrentConnection() else { return false }
+        guard configuration.videoQualityMode == .adaptive,
+              highPerformanceFallbackReason == nil else { return false }
+        var standard = configuration
+        standard.videoQualityMode = .standard
+        standard.enableHighPerformanceMode = false
+        guard reconnect(with: standard) else { return false }
         highPerformanceFallbackReason = reason
         logger.warning("Continuing in Standard: \(reason)")
         return true
