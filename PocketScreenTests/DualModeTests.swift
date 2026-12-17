@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 import RFBProtocol
-import RFBRendering
+@testable import RFBRendering
 import RFBTransport
 import Testing
 import UIKit
@@ -307,5 +307,54 @@ struct DualModeTests {
         #expect(cancelled.scrollPhase == .cancelled)
         #expect(end.last == .gesture(.init(kind: .ended, x: 4, y: 5)))
         #expect(stream.cancel(x: 4, y: 5).isEmpty)
+    }
+}
+
+extension DualModeTests {
+    @Test func distantProgressiveTilesStaySparseOn5K() throws {
+        let buffer = Framebuffer(width: 5120, height: 2880, pixelFormat: .bgra8888)
+        let renderer = FramebufferRenderer(framebuffer: buffer, pixelFormat: .bgra8888)
+        // One white tile and one previous-tile copy establish valid source
+        // metadata for type-1 command 2 at each end of the framebuffer.
+        let base = Data([0, 0, 0, 9, 0, 0, 0, 0, 0, 8, 1, 0, 0])
+        for (x, y): (UInt16, UInt16) in [(0, 0), (5104, 2872)] {
+            try renderer.applyRect(rect: .init(x: x, y: y, width: 16, height: 8,
+                                               encoding: .appleMultiVariantScreenshare), data: base)
+        }
+        let rect = FramebufferRect(x: 0, y: 0, width: 5120, height: 2880, encoding: .appleMultiVariantScreenshare)
+        let count = 5120 * 2880 / 64 / 4
+        var message = Data()
+        withUnsafeBytes(of: UInt32(count + 3).bigEndian) { message.append(contentsOf: $0) }
+        message.append(contentsOf: [1, 0, 0])
+        message.append(Data(count: count))
+        #expect(renderer.applyBatch([(rect, message)], snapshot: false).dirtyRects.isEmpty)
+        message[7] = 0x20
+        message[message.count - 1] = 2
+        let pool = FramebufferSurfacePool(maximumSlotCount: 1)
+        try #require(pool.syncNextSurface(from: buffer) != nil)
+        let result = renderer.applyBatch([(rect, message)], snapshot: false)
+        #expect(result.issues.isEmpty)
+        #expect(result.dirtyRects == [CGRect(x: 8, y: 0, width: 8, height: 8),
+                                     CGRect(x: 5112, y: 2872, width: 8, height: 8)])
+        pool.recordDirtyRects(result.dirtyRects, width: 5120, height: 2880)
+        try #require(pool.syncNextSurface(from: buffer) != nil)
+        let copied = pool.lastSyncedPixelCount * 4
+        #expect(copied == 512)
+        print("DCT sparse 5K dirtyBytes=\(copied)")
+    }
+}
+
+extension DualModeTests {
+    @Test func backgroundInspectionPinsEvenACPUFallbackSurface() throws {
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 128, 64, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+        let surface = FramebufferPresentationSurface(fallbackPixelBuffer: try #require(buffer), width: 128, height: 64)
+        #expect(!surface.isInUse)
+        try autoreleasepool {
+            let view = try #require(surface.makeRetainedPixelBufferForReading())
+            #expect(CVPixelBufferGetWidth(view) == 128)
+            withExtendedLifetime(view) { #expect(surface.isInUse) }
+        }
+        #expect(!surface.isInUse)
     }
 }

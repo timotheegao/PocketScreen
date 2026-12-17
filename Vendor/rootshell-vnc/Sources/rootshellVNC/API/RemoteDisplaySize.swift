@@ -20,14 +20,15 @@ public struct RemoteDisplaySize: Sendable, Equatable {
 
     /// Phone clients expand small viewports to a 1024×600-point workspace.
     /// Tablet windows can request their native point size. Both paths preserve
-    /// the aspect ratio and provide exactly 2×2 backing pixels per Mac point.
-    public static func matching(viewSize: CGSize, expandsSmallWorkspaces: Bool = true) -> RemoteDisplaySize? {
+    /// the aspect ratio. Only constrained TCP uses a 1× backing store.
+    public static func matching(viewSize: CGSize, expandsSmallWorkspaces: Bool = true,
+                                constrainedFramebuffer: Bool = false) -> RemoteDisplaySize? {
         guard viewSize.width.isFinite,
               viewSize.height.isFinite,
               viewSize.width >= 1,
               viewSize.height >= 1 else { return nil }
 
-        let uiScale = 2
+        let uiScale = constrainedFramebuffer ? 1 : 2
         let workspaceScale = expandsSmallWorkspaces ? max(
             1,
             1024 / viewSize.width,
@@ -50,7 +51,7 @@ public struct RemoteDisplaySize: Sendable, Equatable {
         // Stay inside the encoder's 60 fps area tier (see
         // maximumSustained60FPSPixelArea): shrink both axes uniformly so the
         // negotiated pixel area never crosses into the server's 30 fps mode.
-        let maximumPointArea = maximumSustained60FPSPixelArea
+        let maximumPointArea: CGFloat = constrainedFramebuffer ? 1_500_000 : maximumSustained60FPSPixelArea
             / CGFloat(uiScale * uiScale)
         let fpsFit = min(
             1,

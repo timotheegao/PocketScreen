@@ -98,7 +98,7 @@ struct LoopbackRFBIntegrationTests {
         try await waitUntil { server.observedInputs.contains(.key(false, 0xff0d)) }
 
         let viewport = CGSize(width: 700, height: 390)
-        let target = try #require(MatchClientViewport.target(for: viewport))
+        let target = try #require(MatchClientViewport.target(for: viewport, constrainedFramebuffer: true))
         client.updateViewport(viewport, scene: nil)
         client.confirmVisibleDesktop()
         try await waitUntil { server.observedInputs.contains(.resize(target.pixelWidth, target.pixelHeight)) }
@@ -281,7 +281,7 @@ struct LoopbackRFBIntegrationTests {
 
     private func startupSession(
         _ server: LoopbackRFBServer, standard: Bool, pictureBudget: Duration = .seconds(30),
-        probeBudget: Duration? = nil
+        probeBudget: Duration? = nil, reconnectBudget: Duration = .seconds(9)
     ) -> (RootshellSessionClient, MacProfile) {
         var profile = MacProfile(name: "Loopback", username: "fixture")
         profile.tailscaleHost = "127.0.0.1"
@@ -291,7 +291,8 @@ struct LoopbackRFBIntegrationTests {
         let routes = RouteOrchestrator(probe: { endpoint, deadline in
             try await RFBPreflightClient().probe(endpoint, deadline: probeBudget.map { .now + $0 } ?? deadline)
         })
-        return (RootshellSessionClient(routes: routes, firstPictureTimeout: pictureBudget), profile)
+        return (RootshellSessionClient(routes: routes, firstPictureTimeout: pictureBudget,
+                                       reconnectTimeout: reconnectBudget), profile)
     }
 
     @Test func receivesPatternedFramesAndSendsBalancedInputOverTCP() async throws {
@@ -873,5 +874,203 @@ extension LoopbackRFBIntegrationTests {
         #expect(ids == Array(0..<count))
         print("UDP SO_RCVBUF=\(original)->\(actual) packets=\(ids.count) size=1200 elapsed=\(start.duration(to: .now))")
         await channel.close()
+    }
+}
+
+extension LoopbackRFBIntegrationTests {
+    @Test func standardAppliesAutomaticAndManualBandwidthToEncryptedSubscriptions() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple()] + Array(repeating: .apple(.dct), count: 5))
+        let (client, profile) = startupSession(server, standard: true)
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady && server.autoUpdateCount == 1 }
+        for preference in [BandwidthPreference.full, .constrained, .full, .auto] {
+            let previous = server.authenticationCount
+            var next = client.preferences
+            next.bandwidthPreference = preference
+            try #require(client.apply(next))
+            try await waitUntil { client.isInputReady && server.autoUpdateCount == previous + 1 }
+            #expect(client.mediaStatus.active == (preference == .full ? .full : .constrained))
+            #expect(server.advertisedEncodings.last?.contains(preference == .full ? -23 : -27) == true)
+        }
+        #expect(server.clientInits == Array(repeating: 0x81, count: 5))
+        #expect(server.frameTraffic.intervals == [60, 20, 60, 20, 60])
+        #expect(server.frameTraffic.competingRequests == 0)
+        #expect(server.requestedUpdates == Array(repeating: false, count: 10))
+    }
+
+    @Test func encryptedRelayFallsBackAndResizesBeforePixels() async throws {
+        let server = try LoopbackRFBServer(scripts: [
+            .relay(), .relay(.blackholeMedia), .relay(.streaming, ignoreRelease: true), .relay(.streaming),
+            .relay(), .relay(.streaming), .relay(.blackholeMedia)
+        ])
+        // The fixture withholds the first release confirmation for 4 s.
+        // A 3 s greeting budget would expire if retirement consumed it.
+        let (client, profile) = startupSession(server, standard: false, reconnectBudget: .seconds(3))
+        defer { client.disconnect() }
+        let viewport = CGSize(width: 1210, height: 762)
+        client.updateViewport(viewport, scene: nil)
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { server.didReceiveMediaAnswer }
+        let answer = try #require(server.frameTraffic.answers.first)
+        let startup = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
+        let started = try #require(startup.udpProbeStarted)
+        #expect(!startup.receivedMediaDatagram)
+        try await waitUntil { client.state == .reconnecting(toStandard: true) }
+        let now = ContinuousClock.now
+        let trigger = answer.duration(to: now)
+        let probe = started.duration(to: now)
+        try await waitUntil(budget: .seconds(9)) { client.isInputReady && client.presentation.path == .standard }
+        let first = answer.duration(to: .now)
+        let standard = answer.duration(to: try #require(server.frameTraffic.standardInit))
+        #expect(probe >= .milliseconds(2600) && probe <= .milliseconds(3100))
+        #expect(standard > trigger && first > standard && first < .seconds(10))
+        #expect(client.diagnostics?.securityType == 33 && client.allowsSavedPasswordEntry)
+        #expect(server.clientInits == [0xc1, 0x81] && server.authenticationCount == 2)
+        #expect(server.advertisedEncodings.first?.contains(1010) == true)
+        #expect(server.advertisedEncodings.last?.contains(-27) == true)
+        #expect(server.advertisedEncodings.last?.contains(1010) == false)
+        #expect(server.frameTraffic.selected == [42])
+        #expect(server.frameTraffic.modes == [[1208, 760, 1208, 760]])
+        #expect(client.framebufferSize == CGSize(width: 1208, height: 760))
+        #expect(server.requestedUpdates == [false, false, false])
+        let generation = client.attemptGeneration
+        var latency = [Duration]()
+        for x in 100...103 {
+            let point = CGPoint(x: x, y: 100)
+            let start = ContinuousClock.now
+            client.pointer(point, mask: 0)
+            try await waitUntil { client.remotePointer == point }
+            latency.append(start.duration(to: .now))
+        }
+        try await waitUntil { server.frameTraffic.pushed == 32 }
+        try await Task.sleep(for: .milliseconds(450))
+        let traffic = server.frameTraffic
+        let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
+        print("DCT relay trigger=\(trigger) probe=\(probe) standard=\(standard) picture=\(first) rtt=\(latency) windows=\(stats.peakOutstandingUpdates)/\(stats.peakOutstandingBytes) stream=\(stats.peakStreamUpdates) direct=\(stats.directUpdates) intervals=\(traffic.intervals) modes=\(traffic.modes) competing=\(traffic.competingRequests)")
+        #expect(latency.allSatisfy { $0 >= .milliseconds(390) && $0 < .milliseconds(850) })
+        #expect(traffic.intervals == [60])
+        #expect(traffic.competingRequests == 0)
+        #expect((1...2).contains(stats.peakOutstandingUpdates))
+        #expect((20_000...524_288).contains(stats.peakOutstandingBytes))
+        #expect(stats.outstandingUpdates == 0 && stats.outstandingBytes == 0)
+        #expect(stats.peakStreamUpdates <= 1 && stats.directUpdates >= 32)
+        #expect(stats.encodingUsage.first { $0.encoding == .appleMultiVariantScreenshare }?.rectangles == 34)
+        #expect(client.mediaStatus.active == .constrained)
+        client.tapKey(0x20)
+        try await waitUntil { client.reportsLoginWindow == true }
+        client.updateViewport(CGSize(width: 1104, height: 704), scene: nil)
+        client.confirmVisibleDesktop()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(server.frameTraffic.modes.count == 1)
+        client.tapKey(0xff0d)
+        try await waitUntil { client.reportsLoginWindow == false }
+        try await waitUntil { client.framebufferSize == CGSize(width: 1104, height: 704) }
+        #expect(client.lockSignal.state == .checkingDesktop)
+        #expect(server.frameTraffic.modes.last == [1104, 704, 1104, 704])
+        client.confirmVisibleDesktop()
+        #expect(client.attemptGeneration == generation && server.authenticationCount == 2)
+        #expect(client.presentation.path == .standard)
+        var full = client.preferences
+        full.bandwidthPreference = .full
+        let switchStart = ContinuousClock.now
+        try #require(client.apply(full))
+        try await waitUntil(budget: .seconds(14)) {
+            client.isInputReady && client.framebufferSize == CGSize(width: 2208, height: 1408)
+                && server.frameTraffic.intervals.last == 20
+        }
+        let change = switchStart.duration(to: .now)
+        #expect(change >= .seconds(4) && server.frameTraffic.releases == 1)
+        #expect(server.frameTraffic.modes.last == [2208, 1408, 1104, 704])
+        #expect(server.advertisedEncodings.last?.contains(-23) == true)
+        #expect(client.mediaStatus.active == .full)
+        client.disconnect()
+        client.updateViewport(viewport, scene: nil)
+        let redial = ContinuousClock.now
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let ready = redial.duration(to: .now)
+        #expect(client.framebufferSize == CGSize(width: 1208, height: 760))
+        #expect(server.clientInits == [0xc1, 0x81, 0x81, 0x81])
+        #expect(server.advertisedEncodings.dropFirst().allSatisfy { !$0.contains(1010) })
+        #expect(server.frameTraffic.answers.count == 1 && server.frameTraffic.competingRequests == 0)
+        try #require(client.retryHighPerformance())
+        try await waitUntil { server.frameTraffic.answers.count == 2 }
+        #expect(server.clientInits == [0xc1, 0x81, 0x81, 0x81, 0xc1])
+        #expect(server.frameTraffic.releases == 3)
+        print("DCT recovery switch=\(change) redial=\(ready) inits=\(server.clientInits) answers=\(server.frameTraffic.answers.count) releases=\(server.frameTraffic.releases) intervals=\(server.frameTraffic.intervals)")
+    }
+}
+
+extension LoopbackRFBIntegrationTests {
+    @Test func oneRealDatagramSuppressesFastFallbackOnEncryptedRelay() async throws {
+        let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.oneDatagram)])
+        let (client, profile) = startupSession(server, standard: false)
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { server.didReceiveMediaAnswer }
+        try await Task.sleep(for: .seconds(3))
+        let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
+        let elapsed = try #require(stats.udpProbeStarted).duration(to: .now)
+        #expect(stats.receivedMediaDatagram && stats.isHighPerformanceMode && elapsed > .seconds(3))
+        #expect(client.state == .connected && server.clientInits == [0xc1])
+        print("DCT UDP datagram=\(stats.receivedMediaDatagram) elapsed=\(elapsed) inits=\(server.clientInits)")
+    }
+
+    @Test func encryptedRelayBoundsCreditWhileConsumptionIsPaused() async throws {
+        let server = try LoopbackRFBServer(scripts: [.relay(.pressure)])
+        let transport = TransportSession(
+            host: "127.0.0.1", port: server.port, password: "fixture", username: "fixture",
+            preferredEncodings: [.appleMultiVariantScreenshare, .mediaStreamOffer, .raw],
+            appleMediaBandwidthProfile: .constrained, securityPolicy: .macAuthentication)
+        defer { Task { await transport.disconnect() } }
+        // Metadata, tables and the full reference go through the ordered
+        // event stream. Withhold all subsequent direct decoder completions.
+        await transport.setFramebufferUpdateSink { batch in
+            guard let rect = batch.first?.0 else { return false }
+            return rect.encoding == .appleMultiVariantScreenshare && (1..<5120).contains(rect.width)
+        }
+        let consumer = Task {
+            for await event in transport.events {
+                if case .framebufferUpdate = event { try await transport.finishFramebufferUpdate() }
+            }
+        }
+        defer { consumer.cancel() }
+        try await transport.connect()
+        try await waitUntil { server.frameTraffic.pushed == 32 }
+        let held = await transport.statisticsSnapshot()
+        let band = LoopbackRFBServer.dctFrame(width: 512, height: 288, patterned: true).count - 16
+        #expect(held.outstandingUpdates == 2 && held.directUpdates == 2 && held.outstandingBytes == 2 * band)
+        #expect(held.peakOutstandingUpdates == 2 && held.peakOutstandingBytes == 2 * band)
+        #expect(server.clientInits == [0x81] && server.frameTraffic.intervals == [60])
+        for _ in 0..<32 {
+            try await waitForOutstanding(transport)
+            try await transport.finishDirectFramebufferUpdate()
+        }
+        let large = LoopbackRFBServer.dctFrame(width: 1600, height: 1200, patterned: true).count - 16
+        let reference = LoopbackRFBServer.dctFrame(width: 2560, height: 1600, patterned: true).count - 16
+        for bytes in [large, large, reference] {
+            try await waitForOutstanding(transport)
+            // At 4 Mbps even the next 576 kB payload fits in this pause.
+            try await Task.sleep(for: .milliseconds(1350))
+            let stats = await transport.statisticsSnapshot()
+            #expect(stats.outstandingUpdates == 1 && stats.outstandingBytes == bytes)
+            #expect(stats.peakOutstandingBytes == bytes)
+            try await transport.finishDirectFramebufferUpdate()
+        }
+        try await waitForOutstanding(transport)
+        try await transport.finishDirectFramebufferUpdate()
+        let drained = await transport.statisticsSnapshot()
+        #expect(drained.directUpdates == 36 && drained.outstandingUpdates == 0 && drained.outstandingBytes == 0)
+        #expect(server.frameTraffic.competingRequests == 0)
+        print("DCT paused count=\(held.peakOutstandingUpdates) bytes=\(held.peakOutstandingBytes) pair=\(large) exclusive=\(reference) direct=\(drained.directUpdates) remaining=\(drained.outstandingBytes)")
+    }
+
+    private func waitForOutstanding(_ transport: TransportSession) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        while await transport.statisticsSnapshot().outstandingUpdates == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await transport.statisticsSnapshot().outstandingUpdates > 0)
     }
 }

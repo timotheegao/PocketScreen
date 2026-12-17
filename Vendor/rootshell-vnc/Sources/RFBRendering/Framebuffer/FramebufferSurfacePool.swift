@@ -3,6 +3,7 @@ import CoreVideo
 import Foundation
 import IOSurface
 import RFBRenderingC
+import Synchronization
 
 /// Compact dirty-rectangle tracker in integer framebuffer pixel coordinates.
 /// Bounds per-slot tracking to a small fixed number of rectangles so high-rate
@@ -129,9 +130,15 @@ package struct FramebufferDirtyRegion: Sendable, Equatable {
             }
         }
         if rects.count >= Self.maximumRects {
-            let merged = rects.reduce(candidate) { $0.union($1) }
-            rects.removeAll(keepingCapacity: true)
-            rects.append(merged)
+            // A single outlier must not collapse all 16 regions into a
+            // full-screen bounding box. Expand the cheapest existing slot.
+            var best = 0
+            var cost = Int.max
+            for index in rects.indices {
+                let added = rects[index].union(candidate).area - rects[index].area
+                if added < cost { best = index; cost = added }
+            }
+            rects[best] = rects[best].union(candidate)
         } else {
             rects.append(candidate)
         }
@@ -153,6 +160,7 @@ public final class FramebufferPresentationSurface: @unchecked Sendable {
     public let ioSurface: IOSurfaceRef?
     /// Populated only when `IOSurfaceCreate` is unavailable.
     public let fallbackPixelBuffer: CVPixelBuffer?
+    private let fallbackReaders = Mutex(0)
 
     init(ioSurface: IOSurfaceRef, width: Int, height: Int) {
         self.ioSurface = ioSurface
@@ -172,7 +180,7 @@ public final class FramebufferPresentationSurface: @unchecked Sendable {
     /// live `CVPixelBuffer` reader currently holds a kernel use count on the
     /// backing `IOSurface`.
     public var isInUse: Bool {
-        guard let ioSurface else { return false }
+        guard let ioSurface else { return fallbackReaders.withLock { $0 != 0 } }
         return IOSurfaceIsInUse(ioSurface)
     }
 
@@ -184,10 +192,10 @@ public final class FramebufferPresentationSurface: @unchecked Sendable {
     /// to return `true` so ``FramebufferSurfacePool`` will never recycle or
     /// overwrite this surface until the reader releases it.
     ///
-    /// Returns `nil` for CPU fallback surfaces; callers should fall back to
-    /// ``makeCGImage()`` for an immutable snapshot.
+    /// CPU surfaces have no kernel use count. Pin their pool slot with a
+    /// read-only pixel buffer wrapper for the same lifetime.
     public func makeRetainedPixelBufferForReading() -> CVPixelBuffer? {
-        guard let ioSurface else { return nil }
+        guard let ioSurface else { return makeFallbackReader() }
         var unmanaged: Unmanaged<CVPixelBuffer>?
         guard CVPixelBufferCreateWithIOSurface(
             kCFAllocatorDefault,
@@ -198,6 +206,35 @@ public final class FramebufferPresentationSurface: @unchecked Sendable {
             return nil
         }
         return unmanaged.takeRetainedValue()
+    }
+
+    private func makeFallbackReader() -> CVPixelBuffer? {
+        guard let buffer = fallbackPixelBuffer,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            return nil
+        }
+        fallbackReaders.withLock { $0 += 1 }
+        let owner = Unmanaged.passRetained(self)
+        var view: CVPixelBuffer?
+        let status = CVPixelBufferCreateWithBytes(
+            nil, width, height, kCVPixelFormatType_32BGRA, address, CVPixelBufferGetBytesPerRow(buffer),
+            { context, _ in
+                guard let context else { return }
+                Unmanaged<FramebufferPresentationSurface>.fromOpaque(context)
+                    .takeRetainedValue().releaseFallbackReader()
+            }, owner.toOpaque(), nil, &view)
+        guard status == kCVReturnSuccess else {
+            owner.takeRetainedValue().releaseFallbackReader()
+            return nil
+        }
+        return view
+    }
+
+    private func releaseFallbackReader() {
+        if let fallbackPixelBuffer { CVPixelBufferUnlockBaseAddress(fallbackPixelBuffer, .readOnly) }
+        fallbackReaders.withLock { $0 -= 1 }
     }
 
     /// Create an immutable `CGImage` snapshot of this surface without locking

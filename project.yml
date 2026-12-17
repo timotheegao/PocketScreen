@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.3"
-    CURRENT_PROJECT_VERSION: "13"
+    CURRENT_PROJECT_VERSION: "14"
     LM_SKIP_METADATA_EXTRACTION: YES
 packages:
   rootshell-vnc:

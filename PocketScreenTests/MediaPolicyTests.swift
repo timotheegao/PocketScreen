@@ -1,3 +1,4 @@
+import CoreGraphics
 @testable import RFBTransport
 import Testing
 @testable import rootshellVNC
@@ -59,5 +60,45 @@ extension MediaPolicyTests {
         #expect(profile(5120, 2880) == .full)
         preferences.bandwidthPreference = .constrained
         #expect(profile(1920, 1080) == .constrained)
+    }
+}
+
+extension MediaPolicyTests {
+    @Test func remembersOnlySilentUDPOnCurrentEndpointRouteAndPath() {
+        let start = ContinuousClock.now
+        let endpoint = RouteEndpoint(kind: .tailscale, host: "desktop.invalid", port: 5900)
+        let path = PathSnapshot(status: .satisfied, wifi: true, revision: 1)
+        var cache = UDPReachability()
+        cache.mark(endpoint, path: path, now: start)
+        #expect(cache.blocked(endpoint, path: path))
+        #expect(!cache.blocked(.init(kind: .tailscale, host: endpoint.host, port: 5901), path: path))
+        #expect(!cache.blocked(.init(kind: .lan, host: endpoint.host, port: 5900), path: path))
+        #expect(!cache.blocked(.init(kind: .tailscale, host: "other.invalid", port: 5900), path: path))
+        #expect(!cache.blocked(endpoint, path: .init(status: .satisfied, wifi: true, revision: 2)))
+        cache.begin(endpoint, path: path, now: start + .seconds(299))
+        #expect(cache.blocked(endpoint, path: path))
+        cache.begin(endpoint, path: path, now: start + .seconds(301))
+        #expect(!cache.blocked(endpoint, path: path))
+        // An older active connection remains pinned even after the TTL.
+        cache.mark(endpoint, path: path, now: .now - .seconds(310))
+        #expect(cache.blocked(endpoint, path: path))
+        cache.retry(endpoint)
+        #expect(!cache.blocked(endpoint, path: path))
+    }
+
+    @Test func standardProfilesConstrainScaleAreaAndQuality() throws {
+        #expect(MediaPolicy.resolve(.auto, route: .lan, path: .init(cellular: true)) == .constrained)
+        #expect(MediaPolicy.resolve(.auto, route: .lan, path: .init(isConstrained: true)) == .constrained)
+        for viewport in [CGSize(width: 402, height: 860), CGSize(width: 1376, height: 960),
+                         CGSize(width: 1210, height: 762), CGSize(width: 1920, height: 1080)] {
+            let small = try #require(MatchClientViewport.target(for: viewport, constrainedFramebuffer: true))
+            let full = try #require(MatchClientViewport.target(for: viewport))
+            #expect(small.pixelWidth == small.pointWidth && small.pixelHeight == small.pointHeight)
+            #expect(Int(small.pixelWidth) * Int(small.pixelHeight) <= 1_500_000)
+            #expect(full.pixelWidth == 2 * full.pointWidth && full.pixelHeight == 2 * full.pointHeight)
+        }
+        let config = VNCConfiguration(videoQualityMode: .standard, highPerformanceBandwidth: .constrained)
+        #expect(config.effectiveEncodings.contains(.unknown(-27)))
+        #expect(!config.effectiveEncodings.contains(.unknown(-23)))
     }
 }

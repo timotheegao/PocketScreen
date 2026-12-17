@@ -508,8 +508,14 @@ public actor TransportSession {
     /// Classic type-3 request-driven RFB and DCT bootstrap remain at 1 credit.
     private var framebufferCreditWaiter: CheckedContinuation<Void, Never>?
     private let maxUnacknowledgedUpdates = 1
-    private let maxAutoUpdateUnacknowledgedUpdates = 3
-    private let maxAutoUpdateUnacknowledgedBytes = 4 * 1024 * 1024
+    private var constrainedFramebuffer: Bool { appleMediaBandwidthProfile == .constrained }
+    private var standardInterval: Int32 { constrainedFramebuffer ? 60 : 20 }
+    private var maxAutoUpdateUnacknowledgedUpdates: Int { constrainedFramebuffer ? 2 : 3 }
+    private var maxAutoUpdateUnacknowledgedBytes: Int { constrainedFramebuffer ? 512 * 1024 : 4 * 1024 * 1024 }
+    private var peakFramebufferUpdates = 0
+    private var peakFramebufferBytes = 0
+    private var peakStreamUpdates = 0
+    private var directFramebufferUpdates = 0
     private var unacknowledgedUpdateBytesQueue: [Int] = []
     private var unacknowledgedUpdateBytes = 0
     /// Number of framebuffer updates currently in flight through `events`
@@ -586,6 +592,15 @@ public actor TransportSession {
     private var sentAppleMediaAutoFrameUpdate = false
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
     private var acceptedAppleMediaStream = false
+    private var udpProbeStarted: ContinuousClock.Instant?
+    private var receivedMediaDatagram = false
+
+    package var silentUDPProbeStart: ContinuousClock.Instant? {
+        guard acceptedAppleMediaStream, requestAppleMediaStream, !receivedMediaDatagram,
+              handshakeComplete, !isDisconnecting, !terminalDisconnectHandled,
+              !udpChannels.isEmpty else { return nil }
+        return udpProbeStarted
+    }
     private var drainedAppleMediaControlBytes = 0
     private var appleMediaControlBuffer = Data()
     private var appleDecryptedRFBBuffer = Data()
@@ -1091,6 +1106,12 @@ public actor TransportSession {
         startupAuthenticatedAt = nil
         framebufferBytesReceived = 0
         framebufferUpdateCount = 0
+        peakFramebufferUpdates = 0
+        peakFramebufferBytes = 0
+        peakStreamUpdates = 0
+        directFramebufferUpdates = 0
+        udpProbeStarted = nil
+        receivedMediaDatagram = false
         framebufferRectCount = 0
         framebufferEncodingTraffic = [:]
         statsPreviousSample = nil
@@ -1647,6 +1668,8 @@ public actor TransportSession {
             isHighPerformanceMode: acceptedAppleMediaStream,
             mediaBytesReceived: appleRCTLTotalBytesReceived,
             mediaPacketsReceived: mediaPackets,
+            udpProbeStarted: udpProbeStarted,
+            receivedMediaDatagram: receivedMediaDatagram,
             audioPacketsReceived: UInt64(appleRCTLAudioPacketsReceived),
             packetsLostCumulative: lostCumulative,
             bandwidthEstimateKbps: controller.map { Double($0.bandwidthEstimateBps) / 1_000 },
@@ -1657,6 +1680,12 @@ public actor TransportSession {
             framebufferBytesReceived: framebufferBytesReceived,
             framebufferUpdateCount: framebufferUpdateCount,
             framebufferRectCount: framebufferRectCount,
+            outstandingUpdates: unacknowledgedUpdates,
+            outstandingBytes: unacknowledgedUpdateBytes,
+            peakOutstandingUpdates: peakFramebufferUpdates,
+            peakOutstandingBytes: peakFramebufferBytes,
+            peakStreamUpdates: peakStreamUpdates,
+            directUpdates: directFramebufferUpdates,
             encodingUsage: encodingUsage,
             recentInterval: recentInterval,
             recentBitrateKbps: recentBitrateKbps,
@@ -1778,7 +1807,8 @@ public actor TransportSession {
     }
 
     private func completeFramebufferUpdate(fromDirectSink: Bool) async throws {
-        unacknowledgedUpdates = max(0, unacknowledgedUpdates - 1)
+        guard !isDisconnecting, !terminalDisconnectHandled, unacknowledgedUpdates > 0 else { return }
+        unacknowledgedUpdates -= 1
         if !fromDirectSink {
             pendingAsyncStreamFramebufferUpdates = max(0, pendingAsyncStreamFramebufferUpdates - 1)
         }
@@ -1787,23 +1817,22 @@ public actor TransportSession {
             unacknowledgedUpdateBytes = max(0, unacknowledgedUpdateBytes - released)
         }
         defer { resumeFramebufferCreditWaiterIfPossible() }
+        guard !virtualDisplayReleaseRequested else { return }
 
         if pendingAppleDCTAutoUpdateActivation {
             pendingAppleDCTAutoUpdateActivation = false
             let requestInitialFullFrame = pendingAppleDCTInitialFullFrameRequest
             pendingAppleDCTInitialFullFrameRequest = false
             deferredUpdateRequest = false
-            appleAutoUpdateActive = true
             do {
-                try await sendAppleAutoFrameUpdate()
-                // Type 9 is change-gated and may initially emit only dirty
-                // regions. Once it is active, a non-incremental type-3 request
-                // produces the reference image that initializes untouched
-                // framebuffer pixels as well.
+                // Type 2 only installs tables. Seed untouched pixels once,
+                // before subscribing to change-gated type 9. No type 3 may
+                // race the subscription during normal decoding or a resize.
                 if requestInitialFullFrame {
-                    try await sendOneShotFramebufferUpdateRequest(
-                        incremental: false)
+                    try await sendOneShotFramebufferUpdateRequest(incremental: false)
                 }
+                appleAutoUpdateActive = true
+                try await sendAppleAutoFrameUpdate()
             } catch {
                 appleAutoUpdateActive = false
                 pendingAppleDCTAutoUpdateActivation = true
@@ -1954,6 +1983,8 @@ public actor TransportSession {
         framebufferUpdateSink = nil
         controlReadBuffer.removeAll(keepingCapacity: false)
         controlReadOffset = 0
+        unacknowledgedUpdates = 0
+        pendingAsyncStreamFramebufferUpdates = 0
         unacknowledgedUpdateBytesQueue.removeAll(keepingCapacity: false)
         unacknowledgedUpdateBytes = 0
         appleEncryptedInputCipher = nil
@@ -2869,6 +2900,8 @@ public actor TransportSession {
         framebufferUpdateSink = nil
         controlReadBuffer.removeAll(keepingCapacity: false)
         controlReadOffset = 0
+        unacknowledgedUpdates = 0
+        pendingAsyncStreamFramebufferUpdates = 0
         unacknowledgedUpdateBytesQueue.removeAll(keepingCapacity: false)
         unacknowledgedUpdateBytes = 0
         appleEncryptedInputCipher = nil
@@ -2976,6 +3009,8 @@ public actor TransportSession {
                 pixelData = try await readControlChannel(exactly: 4)
 
             case .desktopSize:
+                await waitForFramebufferCreditIfNeeded(drain: true)
+                emittedLayoutEvent = true
                 pixelData = Data()
 
             case .extendedDesktopSize:
@@ -3011,6 +3046,7 @@ public actor TransportSession {
                 let diData = try await readControlChannel(exactly: 24)
                 var diReader = MessageReader(data: diData)
                 let info = try AppleDisplayInfo(reader: &diReader)
+                await waitForFramebufferCreditIfNeeded(drain: true)
                 classicAppleDisplayLayout.append(info)
                 // Preserve the original public per-record event contract.
                 // The batched layout event below is additive and is used for
@@ -3144,6 +3180,8 @@ public actor TransportSession {
                 if acceptedAppleMediaStream {
                     try await handleAppleMediaDisplayInfo2(payload)
                 } else {
+                    await waitForFramebufferCreditIfNeeded(drain: true)
+                    emittedLayoutEvent = true
                     emitAppleRemoteSessionState(
                         from: payload,
                         source: "standard RFB 1105")
@@ -3222,7 +3260,7 @@ public actor TransportSession {
             pendingSelectedDisplayResize = nil
             // A real DesktopSize in the same update is authoritative.
             if pendingResize == nil {
-                rectsWithData.append((selectedDisplayResize, Data()))
+                rectsWithData.insert((selectedDisplayResize, Data()), at: 0)
                 pendingResize = selectedDisplayResize
             }
         }
@@ -3230,11 +3268,7 @@ public actor TransportSession {
         if let resize = pendingResize {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
-            if fullFramebufferRequestPending, appleAutoUpdateActive {
-                // As at bootstrap: the renewed subscription only covers
-                // changes, so one type-3 request fills the new display.
-                try await sendOneShotFramebufferUpdateRequest(incremental: false)
-            }
+            if appleAutoUpdateActive { fullFramebufferRequestPending = false }
         }
 
         if let completeAppleDisplayLayout,
@@ -3324,6 +3358,11 @@ public actor TransportSession {
         }
         publishDeferredServerInit()
 
+        // Do not overshoot the byte window by admitting a second large band.
+        // An indivisible larger reference update can only run alone. Dropping
+        // it would corrupt the persistent decoder state.
+        await waitForFramebufferCreditIfNeeded(incomingBytes: updatePayloadBytes)
+        guard !isDisconnecting, !terminalDisconnectHandled, !virtualDisplayReleaseRequested else { return }
         // Track in-flight credit BEFORE delivering to a direct off-MainActor
         // sink so a fast sink returning credit synchronously or immediately
         // on another queue can never underflow `unacknowledgedUpdates`.
@@ -3331,6 +3370,8 @@ public actor TransportSession {
         unacknowledgedUpdateBytesQueue.append(updatePayloadBytes)
         unacknowledgedUpdateBytes += updatePayloadBytes
 
+        peakFramebufferUpdates = max(peakFramebufferUpdates, unacknowledgedUpdates)
+        peakFramebufferBytes = max(peakFramebufferBytes, unacknowledgedUpdateBytes)
         let deliveredDirectly: Bool
         if !emittedLayoutEvent,
            pendingAsyncStreamFramebufferUpdates == 0,
@@ -3339,8 +3380,11 @@ public actor TransportSession {
         } else {
             deliveredDirectly = false
         }
-        if !deliveredDirectly {
+        if deliveredDirectly {
+            directFramebufferUpdates += 1
+        } else {
             pendingAsyncStreamFramebufferUpdates += 1
+            peakStreamUpdates = max(peakStreamUpdates, pendingAsyncStreamFramebufferUpdates)
             continuation?.yield(.framebufferUpdate(rectsWithData))
         }
         if announcesStandardStreamEncryption {
@@ -3348,28 +3392,17 @@ public actor TransportSession {
             continuation?.yield(.standardStreamEncrypted)
         }
 
-        // Pipeline the next incremental request the moment this update is
-        // fully off the wire, so the server can produce the next update while
-        // this one crosses the event stream and decodes. Apple keeps this RFB
-        // request loop alive after HEVC starts: pixels move to the media path,
-        // while local hardware-cursor shapes remain cursor pseudo-rectangles
-        // on the encrypted control channel.
-        let rects = rectsWithData.map(\.0)
-        let actions = stateMachine.handle(event: .receivedFramebufferUpdate(rects))
+        let actions = stateMachine.handle(event: .receivedFramebufferUpdate(rectsWithData.map(\.0)))
         for action in actions {
-            if case .sendFramebufferUpdateRequest = action,
-               unacknowledgedUpdates >= maxUnacknowledgedUpdates {
-                deferredUpdateRequest = true
+            if case .sendFramebufferUpdateRequest = action {
+                deferredUpdateRequest = !appleAutoUpdateActive
                 continue
             }
             try await executeAction(action)
         }
-
-        if appleAutoUpdateActive
-            || pendingAppleDCTAutoUpdateActivation
-            || pendingAppleClassicAutoUpdateActivation {
-            await waitForFramebufferCreditIfNeeded()
-        }
+        // Stop the Standard reader here even for coalesced encrypted
+        // records. Direct delivery cannot overtake a queued layout event.
+        await waitForFramebufferCreditIfNeeded()
     }
 
     /// Consume one complete Tight rectangle while retaining its compact wire
@@ -3948,6 +3981,9 @@ public actor TransportSession {
                     appleEncryptedControlChannel = try? AESCBCChannel(sendKey: key, recvKey: key)
                 }
                 try await sendAppleMediaPostAcceptEncodingsIfNeeded()
+                if appleMediaComCryptionChannel == nil, udpProbeStarted == nil {
+                    udpProbeStarted = .now
+                }
             }
             log.debug("Sent media stream answer for stream \(answer.streamID)")
         }
@@ -4300,7 +4336,7 @@ public actor TransportSession {
     }
 
     private func resetAppleDCTBootstrapCoverage() {
-        guard appleDCTRequested, fbWidth > 0, fbHeight > 0 else { return }
+        guard appleDCTRequested, !appleAutoUpdateActive, fbWidth > 0, fbHeight > 0 else { return }
         awaitingAppleDCTBootstrap = true
         pendingAppleDCTAutoUpdateActivation = false
         pendingAppleDCTInitialFullFrameRequest = false
@@ -4359,8 +4395,8 @@ public actor TransportSession {
             if messageType == 2, payload.count == 133 {
                 // Type 2 only installs the connection-wide luma and chroma
                 // quantization tables. Apple legitimately sends this control
-                // record as a 0x0 rectangle. Activate the change-gated stream
-                // first; its activation path then requests the complete base.
+                // record as a 0x0 rectangle. Request the complete base once
+                // before activating the change-gated stream.
                 awaitingAppleDCTBootstrap = false
                 pendingAppleDCTAutoUpdateActivation = true
                 pendingAppleDCTInitialFullFrameRequest = true
@@ -4406,7 +4442,7 @@ public actor TransportSession {
               stateMachine.negotiatedVersion?.isApple == true else { return }
         try await sendClientPayload(
             appleAutoFrameUpdateMessage(
-                intervalMilliseconds: 0))
+                intervalMilliseconds: standardInterval))
         framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
     }
 
@@ -4439,25 +4475,29 @@ public actor TransportSession {
                 + error.localizedDescription)
     }
 
-    private var shouldWaitForFramebufferCredit: Bool {
-        if pendingAppleDCTAutoUpdateActivation
+    private func shouldWaitForFramebufferCredit(incomingBytes: Int) -> Bool {
+        guard !virtualDisplayReleaseRequested, !isDisconnecting, !terminalDisconnectHandled,
+              unacknowledgedUpdates != 0 else { return false }
+        if pendingAsyncStreamFramebufferUpdates > 0 || pendingAppleDCTAutoUpdateActivation
             || pendingAppleClassicAutoUpdateActivation {
             return unacknowledgedUpdates >= maxUnacknowledgedUpdates
         }
         if appleAutoUpdateActive {
             return unacknowledgedUpdates >= maxAutoUpdateUnacknowledgedUpdates
                 || unacknowledgedUpdateBytes >= maxAutoUpdateUnacknowledgedBytes
+                || incomingBytes > maxAutoUpdateUnacknowledgedBytes - unacknowledgedUpdateBytes
         }
         return unacknowledgedUpdates >= maxUnacknowledgedUpdates
     }
 
-    private func waitForFramebufferCreditIfNeeded() async {
-        guard !virtualDisplayReleaseRequested else { return }
-        guard shouldWaitForFramebufferCredit else { return }
-        await withCheckedContinuation { continuation in
-            if !shouldWaitForFramebufferCredit {
-                continuation.resume()
-            } else {
+    private func waitForFramebufferCreditIfNeeded(incomingBytes: Int = 0, drain: Bool = false) async {
+        // The adaptive control stream must reach the AVC port negotiation
+        // even when its first 1103 metadata event has no consumer yet.
+        guard !requestAppleMediaStream else { return }
+        while shouldWaitForFramebufferCredit(incomingBytes: incomingBytes)
+                || (drain && unacknowledgedUpdates > 0 && !virtualDisplayReleaseRequested
+                    && !isDisconnecting && !terminalDisconnectHandled) {
+            await withCheckedContinuation { continuation in
                 precondition(framebufferCreditWaiter == nil)
                 framebufferCreditWaiter = continuation
             }
@@ -4465,8 +4505,7 @@ public actor TransportSession {
     }
 
     private func resumeFramebufferCreditWaiterIfPossible() {
-        guard !shouldWaitForFramebufferCredit,
-              let waiter = framebufferCreditWaiter else { return }
+        guard let waiter = framebufferCreditWaiter else { return }
         framebufferCreditWaiter = nil
         waiter.resume()
     }
@@ -4572,6 +4611,7 @@ public actor TransportSession {
     private func noteStandardDesktopSizeSupport(
         _ layout: ExtendedDesktopSizePayload
     ) async throws {
+        await waitForFramebufferCreditIfNeeded(drain: true)
         standardDesktopLayout = layout
         guard let pendingRemoteDisplaySize,
               !usesAppleVirtualDisplays else { return }
@@ -4612,7 +4652,7 @@ public actor TransportSession {
     ) async throws {
         guard !virtualDisplayReleaseRequested, resizePermit?.isValid != false,
               lastAppleRemoteSessionState?.requiresLogin != true else { return }
-        // The display command describes a 2× virtual display with both pixel
+        // The display command describes a virtual display with both pixel
         // and point dimensions. A nominal 110 points/inch gives the virtual display
         // a stable physical size without affecting its explicit HiDPI mode.
         let millimetersPerPoint = Float(25.4 / 110.0)
@@ -4622,7 +4662,7 @@ public actor TransportSession {
             pointWidth: UInt32(requested.pointWidth),
             pointHeight: UInt32(requested.pointHeight))
         // These are fixed capability maxima, not the active mode or an active
-        // resolution cap. The requested pixel/point pair below selects 2×.
+        // resolution cap. The pixel/point pair selects 1× or 2×.
         let displayCount = requestAppleMediaStream ? requestedDisplayCount : 1
         let displays = (0..<displayCount).map { index in
             AppleVirtualDisplay(
@@ -6437,6 +6477,7 @@ public actor TransportSession {
         rebuildAppleMediaSRTPContexts()
         try await sendAppleMediaControlPayload(configuration)
         sentAppleMediaServerConfiguration = true
+        if acceptedAppleMediaStream, udpProbeStarted == nil { udpProbeStarted = .now }
         log.debug("Sent Apple media server configuration message length=\(configuration.count)")
     }
 
@@ -6996,10 +7037,21 @@ public actor TransportSession {
 
         let decryptor = appleMediaSRTPDecryptor
         let captureRawUDPDump = appleMediaUDPDatagramDumpPath != nil
+        let mayReflectKeepalive = isLoopbackHost(appleMediaRemoteHost) && actualPort == binding.remotePort
         let readTask = Task { [weak self, channel, decryptor, captureRawUDPDump] in
+            var sawDatagram = false
             while !Task.isCancelled {
                 do {
                     let datagrams = try await channel.receiveDatagramBatch()
+                    // Count even pre-key packets and audio. A reflected empty
+                    // receiver report on a symmetric loopback socket is our
+                    // own NAT keepalive, not evidence of a working media path.
+                    if !sawDatagram, datagrams.contains(where: {
+                        !mayReflectKeepalive || $0.data != Self.appleMediaUDPKeepaliveDatagram
+                    }) {
+                        sawDatagram = true
+                        await self?.noteMediaDatagram()
+                    }
                     if captureRawUDPDump {
                         await self?.handleAppleMediaUDPDatagrams(
                             datagrams,
@@ -7021,6 +7073,8 @@ public actor TransportSession {
         udpReadTasks.append(readTask)
         startAppleMediaUDPKeepalive(on: channel)
     }
+
+    private func noteMediaDatagram() { receivedMediaDatagram = true }
 
     /// An empty Receiver Report with no SRTCP trailer: the peer discards it,
     /// but a NAT or stateful firewall on the path records the flow.

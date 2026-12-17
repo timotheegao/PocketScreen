@@ -82,12 +82,13 @@ struct LockEvidenceTests {
         }
     }
 
-    @Test @MainActor func visionOnRetinaLockAndDesktop() throws {
+    @Test @MainActor func visionOnRetinaLockAndDesktop() async throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2560, height: 1440), format: format)
         let region = CGRect(x: 320, y: 80, width: 5120, height: 2880)
-        func inspect(menu: Bool) throws -> UnlockTarget? {
+        let sampleName = "Studio"
+        func inspect(menu: Bool) async throws -> UnlockTarget? {
             let image = renderer.image { context in
                 UIColor.darkGray.setFill()
                 context.fill(CGRect(x: 0, y: 0, width: 2560, height: 1440))
@@ -98,7 +99,7 @@ struct LockEvidenceTests {
                     text.draw(at: CGPoint(x: center.x - bounds.width / 2, y: center.y - bounds.height / 2),
                               withAttributes: style)
                 }
-                draw("Studio", center: CGPoint(x: 1280, y: 1230), size: 26)
+                draw(sampleName as NSString, center: CGPoint(x: 1280, y: 1230), size: 26)
                 draw("Enter Password", center: CGPoint(x: 1280, y: 1280), size: 18)
                 if menu {
                     draw("Finder    File    Edit    View    Window    Help", center: CGPoint(x: 300, y: 18), size: 20)
@@ -106,15 +107,23 @@ struct LockEvidenceTests {
             }
             let pixels = try #require(image.cgImage)
             #expect(pixels.width == 5120 && pixels.height == 2880)
-            let frame = DesktopEvidence.image(pixels)
-            #expect(frame.menuBarDetected() == menu)
-            return LockEvidence.inspect(frame, username: "studio", reported: true, visualPrompt: false,
-                                        region: region, generation: 1, episode: 1)
+            let source = DisconnectBackdrop.image(pixels, CGRect(origin: .zero, size: region.size))
+            return try await Task.detached(priority: .utility) {
+                let frame = try #require(source.desktopEvidence())
+                guard case .image(let scaled) = frame else {
+                    Issue.record("Missing downsampled lock image")
+                    return nil as UnlockTarget?
+                }
+                #expect(scaled.width == 2560 && scaled.height == 1440)
+                #expect(frame.menuBarDetected() == menu)
+                return LockEvidence.inspect(frame, username: sampleName.lowercased(), reported: true, visualPrompt: false,
+                                            region: region, generation: 1, episode: 1)
+            }.value
         }
-        let found = try #require(try inspect(menu: false))
+        let found = try #require(try await inspect(menu: false))
         let (x, y) = CanvasPresentation(path: .standard, region: region).coordinates(found.point)
         #expect(abs(Int(x) - 2880) <= 8)
         #expect(abs(Int(y) - 2640) <= 8)
-        #expect(try inspect(menu: true) == nil)
+        #expect(try await inspect(menu: true) == nil)
     }
 }

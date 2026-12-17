@@ -26,6 +26,8 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var silentTLS = false
         var roundTripDelay: TimeInterval = 0
         var appleDesktop: AppleDesktop?
+        var relayed = false
+        var ignoreRelease = false
         var closeAfterGreeting = false
         var closeBeforeGreeting = false
 
@@ -33,11 +35,17 @@ final class LoopbackRFBServer: @unchecked Sendable {
             Script(fragments: [ProtocolVersion.apple.wireBytes()], version: .apple, securityTypes: [33],
                    servesDesktop: desktop != nil, roundTripDelay: delay, appleDesktop: desktop)
         }
+        static func relay(_ desktop: AppleDesktop? = nil, ignoreRelease: Bool = false) -> Script {
+            var script = apple(desktop)
+            script.relayed = true
+            script.ignoreRelease = ignoreRelease
+            return script
+        }
         var cursorBeforeResize: (x: UInt16, y: UInt16, gate: DispatchSemaphore)?
     }
 
     enum AppleDesktop: Sendable {
-        case blackholeMedia, silentMedia, lockedBeforeKey, slow5K, silentStandard, tiled, dct
+        case blackholeMedia, oneDatagram, silentMedia, lockedBeforeKey, slow5K, silentStandard, tiled, dct, streaming, pressure
     }
 
     enum Input: Equatable {
@@ -64,6 +72,19 @@ final class LoopbackRFBServer: @unchecked Sendable {
     private var autoUpdates = 0
     private var videoPort: UInt16?
     private var releasedDisplay = false
+
+    struct FrameTraffic {
+        var answers: [ContinuousClock.Instant] = []
+        var standardInit: ContinuousClock.Instant?
+        var intervals: [UInt16] = []
+        var selected: [UInt16] = []
+        var modes: [[UInt16]] = []
+        var competingRequests = 0
+        var pushed = 0
+        var releases = 0
+    }
+    private var traffic = FrameTraffic()
+    var frameTraffic: FrameTraffic { recording.withLock { traffic } }
 
     init(scripts: [Script]) throws {
         let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -128,6 +149,14 @@ final class LoopbackRFBServer: @unchecked Sendable {
             recording.withLock { closedConnections += 1 }
         }
         recording.withLock { acceptedConnections += 1 }
+        if script.relayed {
+            try throughRelay(client) { try serve($0, script: script) }
+        } else {
+            try serve(client, script: script)
+        }
+    }
+
+    private func serve(_ client: Int32, script: Script) throws {
         var one: Int32 = 1
         var timeout = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
@@ -164,7 +193,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         }
 
         if let desktop = script.appleDesktop {
-            try serveApple(desktop, client: client, delay: script.roundTripDelay)
+            try serveApple(desktop, client: client, script: script)
             return
         }
         guard try receive(1, from: client) == Data([1]) else { throw Fault.unexpectedInput }
@@ -182,10 +211,10 @@ final class LoopbackRFBServer: @unchecked Sendable {
         if apple != nil {
             name = Data(count: AppleServerCapabilities.serverInitPrefixByteCount)
             name[6 + 2] = 0x20 // command 0x12, SetEncryption
-            if apple == .tiled { name[6 + 3] = 0x04 } // command 29, virtual display
+            if apple == .tiled || apple == .streaming { name[6 + 3] = 0x04 } // command 29, virtual display
         }
         name.append(Data("Loopback Desktop".utf8))
-        var packet = Data(apple == .slow5K ? [20, 0, 11, 64] : [0, 160, 0, apple == .dct ? 128 : 96])
+        var packet = Data(apple == .slow5K || apple == .streaming || apple == .pressure ? [20, 0, 11, 64] : [0, 160, 0, apple == .dct ? 128 : 96])
         packet.append(contentsOf: [
             32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0
         ])
@@ -247,19 +276,19 @@ final class LoopbackRFBServer: @unchecked Sendable {
     }
 
     /// Valid DisplayInfo2 v5 with session flags and no display records.
-    private func sendLoginWindow(_ locked: Bool, to client: Int32) throws {
+    private func sendLoginWindow(_ locked: Bool, to client: Int32, stream: Stream? = nil) throws {
         var update = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 81, 0, 18, 0, 5])
         update.append(Data(repeating: 0, count: 12))
         update.append(contentsOf: [0, 0, 0, locked ? 0x1c : 0x04])
-        try send(update, to: client)
+        try send(stream?.frame(update) ?? update, to: client)
     }
 
-    private func sendCursor(_ x: UInt16, _ y: UInt16, to client: Int32) throws {
+    private func sendCursor(_ x: UInt16, _ y: UInt16, to client: Int32, stream: Stream? = nil) throws {
         var update = Data([0, 0, 0, 1])
         withUnsafeBytes(of: x.bigEndian) { update.append(contentsOf: $0) }
         withUnsafeBytes(of: y.bigEndian) { update.append(contentsOf: $0) }
         update.append(contentsOf: [0, 0, 0, 0, 0, 0, 4, 76]) // Apple 1100
-        try send(update, to: client)
+        try send(stream?.frame(update) ?? update, to: client)
     }
 
     private func readClientMessages(_ client: Int32, script: Script) throws {
@@ -417,11 +446,15 @@ private extension LoopbackRFBServer {
         return key
     }
 
-    func serveApple(_ desktop: AppleDesktop, client: Int32, delay: TimeInterval) throws {
+    func serveApple(_ desktop: AppleDesktop, client: Int32, script: Script) throws {
+        let delay = script.roundTripDelay
         let sessionKey = try authenticateMac(client, delay: delay)
         let flags = try receive(1, from: client)[0]
-        recording.withLock { initializations.append(flags) }
-        let media = [.blackholeMedia, .lockedBeforeKey, .silentMedia].contains(desktop)
+        recording.withLock {
+            initializations.append(flags)
+            if flags == 0x81, traffic.standardInit == nil { traffic.standardInit = .now }
+        }
+        let media = [.blackholeMedia, .oneDatagram, .lockedBeforeKey, .silentMedia].contains(desktop)
         guard flags == (media ? 0xc1 : 0x81) else { throw Fault.unexpectedInput }
         Thread.sleep(forTimeInterval: delay)
         try serverInit(to: client, apple: desktop)
@@ -464,17 +497,71 @@ private extension LoopbackRFBServer {
         let udp = media ? try offerBlackhole(client, stream: stream) : nil
         defer { if let udp { Darwin.close(udp) } }
         var updates = 0
+        var subscribed = false
+        var nextFrame: ContinuousClock.Instant?
+        let band = Self.dctFrame(width: 512, height: 288, patterned: true)
         while true {
+            if let due = nextFrame {
+                if due <= .now {
+                    try send(stream.frame(band), to: client)
+                    let count = recording.withLock {
+                        traffic.pushed += 1
+                        return traffic.pushed
+                    }
+                    if count == 32, desktop == .pressure {
+                        // Two large bands fit by count only. A still larger
+                        // indivisible reference must own the window alone.
+                        let large = Self.dctFrame(width: 1600, height: 1200, patterned: true)
+                        let reference = Self.dctFrame(width: 2560, height: 1600, patterned: true)
+                        try send(stream.frame(large + large + reference + band), to: client)
+                    }
+                    guard let interval = frameTraffic.intervals.last else { throw Fault.unexpectedInput }
+                    nextFrame = count < 32 ? due + .milliseconds(Int64(interval)) : nil
+                    continue
+                }
+                var pending = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+                if poll(&pending, 1, 4) == 0 { continue }
+            }
             let size = try word(receive(2, from: client), at: 0)
             let message = try stream.decode(receive(Int(size), from: client))
             switch message.first {
             case 0x1c where media:
-                recording.withLock { mediaAnswerReceived = true }
+                recording.withLock {
+                    mediaAnswerReceived = true
+                    traffic.answers.append(.now)
+                }
+                if desktop == .oneDatagram, let udp {
+                    // Symmetric UDP: send from the advertised server port
+                    // to the connected viewer socket on the same port.
+                    var address = sockaddr_in()
+                    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let packet: [UInt8] = [0x80, 0x65, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 42]
+                    let sent = withUnsafeMutablePointer(to: &address) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { peer -> Int in
+                            guard getsockname(udp, peer, &length) == 0 else { return -1 }
+                            return Darwin.sendto(udp, packet, packet.count, 0, peer, length)
+                        }
+                    }
+                    guard sent == packet.count else { throw Fault.system(errno) }
+                }
             case 29:
                 let mode = AppleDisplayConfiguration.headerWireSize + AppleVirtualDisplay.fixedWireSize
                 guard message.count >= mode + AppleVirtualDisplayMode.wireSize else { throw Fault.unexpectedInput }
+                let dimensions = [2, 6, 10, 14].map { word(message, at: mode + $0) }
                 recording.withLock {
-                    inputs.append(.resize(word(message, at: mode + 2), word(message, at: mode + 6)))
+                    inputs.append(.resize(dimensions[0], dimensions[1]))
+                    traffic.modes.append(dimensions)
+                }
+                if desktop == .streaming {
+                    var layout = Self.displays([(7, dimensions[0], dimensions[1])])
+                    layout[3] = 2
+                    // One mixed RFB update, split across two chained CBC records.
+                    if subscribed {
+                        layout.append(Self.dctFrame(width: dimensions[0], height: dimensions[1]).dropFirst(4))
+                    } else {
+                        layout.append(Self.dctTables.dropFirst(4))
+                    }
+                    try send(stream.frame(layout.dropLast()) + stream.frame(Data(layout.suffix(1))), to: client)
                 }
             case 2 where !media:
                 // Standard virtual-display release is itself encrypted. The
@@ -483,15 +570,33 @@ private extension LoopbackRFBServer {
                       message.suffix(16) == ClientMessage.appleMediaStreamRequest.serialize() else {
                     throw Fault.unexpectedInput
                 }
-                recording.withLock { releasedDisplay = true }
-                try send(stream.frame(offer), to: client)
-            case 2, 0x21, 0x0d: break
+                recording.withLock {
+                    releasedDisplay = true
+                    traffic.releases += 1
+                }
+                if !script.ignoreRelease { try send(stream.frame(offer), to: client) }
+            case 0x0d:
+                guard message.count == 8 else { throw Fault.unexpectedInput }
+                recording.withLock { traffic.selected.append(word(message, at: 6)) }
+            case 2, 0x21: break
             case 9:
                 guard message.count == 16 else { throw Fault.unexpectedInput }
-                if !media { recording.withLock { autoUpdates += 1 } }
+                if !media {
+                    recording.withLock {
+                        autoUpdates += 1
+                        traffic.intervals.append(word(message, at: 6))
+                    }
+                    if !subscribed, desktop == .pressure || (desktop == .streaming && frameTraffic.pushed == 0) {
+                        nextFrame = .now
+                    }
+                    subscribed = true
+                }
             case 3 where !media:
                 guard message.count == 10 else { throw Fault.unexpectedInput }
-                recording.withLock { encryptedRequests.append(message[1] == 1) }
+                recording.withLock {
+                    encryptedRequests.append(message[1] == 1)
+                    if subscribed { traffic.competingRequests += 1 }
+                }
                 updates += 1
                 switch (desktop, updates) {
                 case (.slow5K, 1): try sendSlow5KFrame(to: client, stream: stream)
@@ -505,9 +610,18 @@ private extension LoopbackRFBServer {
                     var pixel = Data([0, 0, 0, 1, 0, x, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0])
                     pixel.append(contentsOf: x == 0 ? [0, 0, 255, 255] : [0, 255, 0, 255])
                     try send(stream.frame(pixel), to: client)
-                case (.dct, 1):
-                    let tables = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 243, 0, 0, 0, 129, 2])
-                    try send(stream.frame(tables + Data(repeating: 1, count: 128)), to: client)
+                case (.dct, 1), (.pressure, 1):
+                    try send(stream.frame(Self.dctTables), to: client)
+                case (.pressure, 2):
+                    try send(stream.frame(Self.dctFrame(width: 5120, height: 2880)), to: client)
+                case (.streaming, 1):
+                    try send(stream.frame(Self.displays([(42, 2560, 2880), (77, 2560, 2880)])), to: client)
+                case (.streaming, 3):
+                    guard let dimensions = frameTraffic.modes.last, message[1] == 0,
+                          word(message, at: 6) == dimensions[0], word(message, at: 8) == dimensions[1] else {
+                        throw Fault.unexpectedInput
+                    }
+                    try send(stream.frame(Self.dctFrame(width: dimensions[0], height: dimensions[1])), to: client)
                 default: break
                 }
             case 3 where media: break
@@ -517,11 +631,20 @@ private extension LoopbackRFBServer {
                     guard message[i] == 4 else { throw Fault.unexpectedInput }
                     let key = (UInt32(word(message, at: i + 4)) << 16) | UInt32(word(message, at: i + 6))
                     recording.withLock { inputs.append(.key(message[i + 1] != 0, key)) }
+                    if desktop == .streaming, message[i + 1] == 0, key == 0x20 || key == 0xff0d {
+                        try sendLoginWindow(key == 0x20, to: client, stream: stream)
+                    }
                 }
+            case 5 where desktop == .streaming:
+                guard message.count == 6 else { throw Fault.unexpectedInput }
+                try sendCursor(word(message, at: 2), word(message, at: 4), to: client, stream: stream)
             default: throw Fault.unexpectedInput
             }
         }
     }
+
+    static let dctTables = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 243, 0, 0, 0, 129, 2])
+        + Data(repeating: 1, count: 128)
 
     func tiledFrame(dct: Bool) -> Data {
         let tile = dct ? 8 : 4
@@ -572,5 +695,103 @@ private extension LoopbackRFBServer {
             Darwin.close(fd)
             throw error
         }
+    }
+}
+
+extension LoopbackRFBServer {
+    /// Full duplex, 200 ms propagation per direction and 500,000 bytes/s
+    /// serialization. Independent bounded queues overlap propagation with
+    /// serialization and never hold up an upstream pointer behind a downlink.
+    private func throughRelay(_ socket: Int32, serve: (Int32) throws -> Void) throws {
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw Fault.system(errno) }
+        defer { pair.forEach { Darwin.close($0) } }
+        let group = DispatchGroup()
+        for (input, output) in [(socket, pair[0]), (pair[0], socket)] {
+            var one: Int32 = 1
+            setsockopt(output, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+            DispatchQueue.global().async(group: group) { [self] in
+                let writer = DispatchQueue(label: "PocketScreenTests.PacedWriter")
+                let space = DispatchSemaphore(value: 32)
+                var due = DispatchTime.now().uptimeNanoseconds
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                while true {
+                    space.wait()
+                    let read = recv(input, &bytes, 8192, 0)
+                    guard read > 0 else { space.signal(); break }
+                    let chunk = Data(bytes.prefix(read))
+                    due = max(due, DispatchTime.now().uptimeNanoseconds + 200_000_000) + UInt64(read) * 2_000
+                    let delivery = DispatchTime(uptimeNanoseconds: due)
+                    writer.async {
+                        defer { space.signal() }
+                        _ = DispatchSemaphore(value: 0).wait(timeout: delivery)
+                        try? self.send(chunk, to: output)
+                    }
+                }
+                writer.sync { _ = shutdown(output, SHUT_WR) }
+            }
+        }
+        defer {
+            shutdown(pair[0], SHUT_RDWR)
+            shutdown(pair[1], SHUT_RDWR)
+            shutdown(socket, SHUT_RDWR)
+            group.wait()
+        }
+        try serve(pair[1])
+    }
+
+    static func displays(_ screens: [(id: UInt16, width: UInt16, height: UInt16)]) -> Data {
+        var message = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 81])
+        var info = Data(count: 22 + 56 * screens.count)
+        func put(_ value: UInt16, at index: Int) {
+            info[index] = UInt8(value >> 8)
+            info[index + 1] = UInt8(truncatingIfNeeded: value)
+        }
+        put(UInt16(info.count - 2), at: 0)
+        put(5, at: 2)
+        put(4, at: 18)
+        put(UInt16(screens.count), at: 20)
+        var x: UInt16 = 0
+        for (index, display) in screens.enumerated() {
+            let start = 22 + 56 * index
+            put(display.id, at: start + 18)
+            put(x, at: start + 30)
+            put(display.height, at: start + 32)
+            x += display.width
+            put(x, at: start + 34)
+        }
+        message.append(info)
+        return message
+    }
+
+    /// A real 1011 type-0 run, either solid white or a two-color mask with
+    /// eight explicit rows per tile. The decoder consumes the entire body.
+    static func dctFrame(width: UInt16, height: UInt16, patterned: Bool = false) -> Data {
+        var frame = Data([0, 0, 0, 1, 0, 0, 0, 0])
+        withUnsafeBytes(of: width.bigEndian) { frame.append(contentsOf: $0) }
+        withUnsafeBytes(of: height.bigEndian) { frame.append(contentsOf: $0) }
+        frame.append(contentsOf: [0, 0, 3, 243])
+        let tiles = ((Int(width) + 7) / 8) * ((Int(height) + 7) / 8)
+        precondition(tiles >= 17 && tiles <= 0x20_0000)
+        var count = tiles - 17
+        var commands: [UInt8] = [patterned ? 0x3f : 0x0f]
+        var carry: UInt8 = 0x80
+        repeat {
+            var byte = UInt8(count & 127)
+            count >>= 7
+            if count != 0 { byte |= 0x80 }
+            commands.append(carry | (byte >> 1))
+            carry = byte << 7
+        } while count > 0
+        commands.append(carry)
+        var body = Data([0, 0, 0, 0, 0, UInt8(6 + commands.count)] + commands)
+        if patterned {
+            var masks = Data(repeating: 0xaa, count: tiles * 9)
+            for offset in stride(from: 0, to: masks.count, by: 9) { masks[offset] = 0 }
+            body.append(masks)
+        } else { body.append(0) }
+        withUnsafeBytes(of: UInt32(body.count).bigEndian) { frame.append(contentsOf: $0) }
+        frame.append(body)
+        return frame
     }
 }

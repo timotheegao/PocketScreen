@@ -504,7 +504,7 @@ public struct VNCConfiguration: Sendable {
                 .appleMultiVariantScreenshare, .tight, .lastRect,
                 .zrle, .zlib, .copyRect,
                 .unknown(1105), .unknown(1101), .unknown(1100), .unknown(1104),
-                .raw, .unknown(-23),
+                .raw, .unknown(highPerformanceBandwidth == .constrained ? -27 : -23),
             ]
             for encoding in standardEncodings.reversed() {
                 encodings.removeAll { $0 == encoding }

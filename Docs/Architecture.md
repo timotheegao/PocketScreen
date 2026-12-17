@@ -4,9 +4,11 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 ## Discovery and routes
 
-`BonjourDiscoveryService` browses `_rfb._tcp` and resolves the service at connection time. `MacProfileStore` saves the discovery identity, manual LAN and Tailscale endpoints, username, and viewing preferences under stable profile UUIDs. `NetworkPathSource` supplies a network snapshot to `RoutePlanner`. The first local probe gets a 450 ms head start, or 350 ms for a manually entered LAN address on cellular. `RouteOrchestrator` cancels the other route before it reads a password and hands off the winner. Protocol errors end route selection.
+`BonjourDiscoveryService` browses `_rfb._tcp` and resolves the service at connection time. `MacProfileStore` saves the discovery identity, manual LAN and Tailscale endpoints, username, and viewing preferences under stable profile UUIDs. `NetworkPathSource` supplies a network snapshot to `RoutePlanner`. A path revision distinguishes handoffs with the same network cost. The first local probe gets a 450 ms head start, or 350 ms for a manually entered LAN address on cellular. `RouteOrchestrator` cancels the other route before it reads a password and hands off the winner. Protocol errors end route selection.
 
 `RFBPreflightClient` checks the server banner and offered security types before the app submits credentials. `RootshellSessionClient` uses the selected security policy in the authenticated session. The security type and the negotiated content encryption are separate values.
+
+After 2.6 seconds of silence on negotiated UDP sockets with live TCP, the app closes the media connection and authenticates again on the selected endpoint with Standard ClientInit (0x81). Standard negotiates its own stream key. The app remembers silent UDP for five minutes per host, port, route and network path. The active session keeps the result across unlock and settings changes. A path change or Retry High Performance allows a new probe.
 
 `RemoteSessionRun` keeps the desktop page and its temporary credential while an eligible connection is retried. Returning from the background reuses a live connection or allows one automatic retry for an eligible loss. The disconnect card waits for the retry result. A successful replacement clears the obscured disconnect picture after its first complete frame. The profile store merges settings and connection history into the latest matching profile.
 
@@ -24,6 +26,8 @@ PocketScreen is a SwiftUI application with a UIKit canvas for remote rendering a
 
 `RootshellSessionClient` manages the Standard framebuffer and High Performance video paths. `RemoteCanvasView` hosts the selected rendering layer, coordinates normalized viewport and pointer handling, and preserves the last complete frame during a controlled transport replacement.
 
+Standard decodes 1011 updates in order with bounded transport credit. Data Saver requests a 60 ms interval and a 1× virtual display with Match Window. Full requests 20 ms and 2×. DisplayInfo2 can allow a resize before the physical reference picture arrives. Login Window and pending lock prompts block this request. Resizing grants no permission to enter a password or upgrade the transport.
+
 The canvas updates the local cursor layer on each input sample. An iOS 18 `UIUpdateLink` sends the final pointer position and accumulated scroll delta before the Core Animation transaction commits. Button and phase transitions flush pending motion first. A generation change discards it. Apple cursor position updates are independent of shape updates. The canvas ignores recent echoes and waits for 100 ms of local inactivity before reconciling an unfamiliar position.
 
 `RemoteKeyboard` owns keys across hardware presses, modifier locks, and timed shortcuts. A non-text responder serves hardware input and a separate text field hosts the software keyboard and IME.
@@ -32,4 +36,4 @@ The canvas updates the local cursor layer on each input sample. An iOS 18 `UIUpd
 
 ## Test fixtures
 
-The in-process session fixtures exercise the host list, errors, view state, and input without a remote Mac. Loopback tests cover TCP connection replacement, pointer delivery and ordered UDP bursts. `VideoLatencyTests` encodes numbered HEVC frames with VideoToolbox and checks the decoded pixels, latency and display layer submissions after RTP reassembly. Display submission time excludes physical scanout. The simulator suite also encodes a tone with AudioToolbox, drives the AVFoundation sample buffer renderer across two playback intervals, and checks Vision against a synthetic 5K image.
+The in-process session fixtures exercise the host list, errors, view state, and input without a remote Mac. Loopback tests cover TCP connection replacement, pointer delivery and ordered UDP bursts. A bidirectional relay adds 200 ms of propagation in each direction and limits each direction to 4 Mbps. The fixture uses 2048-bit RSA Type 33 authentication and chained Apple ComCryption records for startup, Standard framebuffer updates and input. `VideoLatencyTests` encodes numbered HEVC frames with VideoToolbox and checks the decoded pixels, latency and display layer submissions after RTP reassembly. Display submission time excludes physical scanout. The simulator suite also encodes a tone with AudioToolbox, drives the AVFoundation sample buffer renderer across two playback intervals, and checks Vision against a synthetic 5K image.

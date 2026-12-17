@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import CoreVideo
 import Foundation
 import ImageIO
@@ -26,17 +27,17 @@ struct AppleLoginTextAnalysis: Equatable, Sendable {
 /// password/login evidence in the part of the screen where macOS places it.
 enum AppleLoginScreenDetector {
     static func recognize(cgImage: CGImage) throws -> AppleLoginTextAnalysis {
-        try recognize(handler: VNImageRequestHandler(
-            cgImage: cgImage,
-            orientation: .up,
-            options: [:]))
+        try recognize(input: CIImage(cgImage: cgImage))
     }
 
-    static func recognize(
-        pixelBuffer: CVPixelBuffer
-    ) throws -> AppleLoginTextAnalysis {
-        try recognize(handler: VNImageRequestHandler(
-            cvPixelBuffer: pixelBuffer,
+    static func recognize(pixelBuffer: CVPixelBuffer) throws -> AppleLoginTextAnalysis {
+        try recognize(input: CIImage(cvPixelBuffer: pixelBuffer))
+    }
+
+    private static func recognize(input: CIImage) throws -> AppleLoginTextAnalysis {
+        let scale = min(1, 2560 / max(input.extent.width, input.extent.height))
+        return try recognize(handler: VNImageRequestHandler(
+            ciImage: input.transformed(by: .init(scaleX: scale, y: scale)),
             orientation: .up,
             options: [:]))
     }

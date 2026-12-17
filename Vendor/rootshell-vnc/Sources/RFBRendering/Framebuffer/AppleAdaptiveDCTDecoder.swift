@@ -453,16 +453,15 @@ final class AppleAdaptiveDCTDecoder {
     }
 
     /// Decode the currently implemented type-0, type-1, and type-2 commands
-    /// directly into the framebuffer. Returns the tight modified pixel bounds
-    /// (or `nil` if no framebuffer pixels were written, such as type-2
-    /// quantization tables or all-skip type-1 refinement).
+    /// directly into the framebuffer. Return bounded dirty regions so distant
+    /// refinement tiles do not force a full-surface copy.
     @discardableResult
     func render(
         rect: FramebufferRect,
         payload: Data,
         to framebuffer: Framebuffer,
         drawPixels: Bool = true
-    ) throws -> CGRect? {
+    ) throws -> [CGRect] {
         guard payload.count >= 5 else {
             throw AppleAdaptiveDCTError.malformed("DCT payload is shorter than 5 bytes")
         }
@@ -495,7 +494,7 @@ final class AppleAdaptiveDCTDecoder {
                     chromaQuantization[i] = UInt16(bytes[69 + i])
                 }
             }
-            return nil
+            return []
 
         case 0:
             guard length >= 7 else {
@@ -523,7 +522,7 @@ final class AppleAdaptiveDCTDecoder {
                     rebasing: payloadBytes[10..<(4 + dataOffset)])
                 let dataBytes = UnsafeRawBufferPointer(
                     rebasing: payloadBytes[(4 + dataOffset)...])
-                return try renderType0(
+                let dirty = try renderType0(
                     rect: rect,
                     field1: field1,
                     field2: field2,
@@ -531,6 +530,7 @@ final class AppleAdaptiveDCTDecoder {
                     dataBytes: dataBytes,
                     to: framebuffer,
                     drawPixels: drawPixels)
+                return dirty.map { [$0] } ?? []
             }
 
         default:
@@ -984,7 +984,7 @@ final class AppleAdaptiveDCTDecoder {
         messageLength: Int,
         to framebuffer: Framebuffer,
         drawPixels: Bool
-    ) throws -> CGRect? {
+    ) throws -> [CGRect] {
         guard messageLength >= 4 else {
             throw AppleAdaptiveDCTError.malformed("Malformed DCT type-1 message length")
         }
@@ -1011,10 +1011,8 @@ final class AppleAdaptiveDCTDecoder {
                 let framebufferTilesWide = (framebufferWidth + 7) / 8
                 let refinementMap = UnsafeMutableBufferPointer(rebasing: scratchMaps[99..<198])
 
-                var dirtyMinX = Int.max
-                var dirtyMinY = Int.max
-                var dirtyMaxX = Int.min
-                var dirtyMaxY = Int.min
+                var dirty = FramebufferDirtyRegion()
+                var runStart: Int?
 
                 try framebuffer.withUnsafeMutablePixelBytes { raw, width, height, bytesPerRow, _ in
                     var tileNumber = 0
@@ -1058,12 +1056,7 @@ final class AppleAdaptiveDCTDecoder {
                                         refined.flags)
                                 }
                             }
-                            if pixelX < dirtyMinX { dirtyMinX = pixelX }
-                            if pixelY < dirtyMinY { dirtyMinY = pixelY }
-                            let endX = pixelX + 8
-                            let endY = pixelY + 8
-                            if endX > dirtyMaxX { dirtyMaxX = endX }
-                            if endY > dirtyMaxY { dirtyMaxY = endY }
+                            if runStart == nil { runStart = pixelX }
 
                         case 2:
                             let metadata = tileStates.metadata[globalIndex]
@@ -1081,12 +1074,7 @@ final class AppleAdaptiveDCTDecoder {
                                         base: raw, width: width, height: height,
                                         bytesPerRow: bytesPerRow)
                                 }
-                                if pixelX < dirtyMinX { dirtyMinX = pixelX }
-                                if pixelY < dirtyMinY { dirtyMinY = pixelY }
-                                let endX = pixelX + 8
-                                let endY = pixelY + 8
-                                if endX > dirtyMaxX { dirtyMaxX = endX }
-                                if endY > dirtyMaxY { dirtyMaxY = endY }
+                                if runStart == nil { runStart = pixelX }
                             }
 
                         case 3:
@@ -1113,17 +1101,20 @@ final class AppleAdaptiveDCTDecoder {
                                         cachedCoefficients, kernel.luma, kernel.chroma, 0)
                                 }
                             }
-                            if pixelX < dirtyMinX { dirtyMinX = pixelX }
-                            if pixelY < dirtyMinY { dirtyMinY = pixelY }
-                            let endX = pixelX + 8
-                            let endY = pixelY + 8
-                            if endX > dirtyMaxX { dirtyMaxX = endX }
-                            if endY > dirtyMaxY { dirtyMaxY = endY }
+                            if runStart == nil { runStart = pixelX }
 
                         default:
                             break
                         }
 
+                        // Emit a run at the first skip or end of a row. The
+                        // bounded tracker coalesces dense adjacent rows.
+                        if let start = runStart, command == 0 || localX + 1 == tilesWide {
+                            let end = command == 0 ? pixelX : pixelX + 8
+                            dirty.insert(x: start, y: pixelY, width: end - start, height: 8,
+                                         boundsWidth: width, boundsHeight: height)
+                            runStart = nil
+                        }
                         tileNumber &+= 1
                         localX &+= 1
                         if localX == tilesWide {
@@ -1134,29 +1125,8 @@ final class AppleAdaptiveDCTDecoder {
                             pixelX &+= 8
                         }
                     }
-
-                    if dirtyMinX < dirtyMaxX && dirtyMinY < dirtyMaxY {
-                        let minX = max(0, dirtyMinX)
-                        let minY = max(0, dirtyMinY)
-                        let maxX = min(width, dirtyMaxX)
-                        let maxY = min(height, dirtyMaxY)
-                        if minX < maxX && minY < maxY {
-                            dirtyMinX = minX
-                            dirtyMinY = minY
-                            dirtyMaxX = maxX
-                            dirtyMaxY = maxY
-                        } else {
-                            dirtyMinX = Int.max
-                        }
-                    }
                 }
-
-                guard dirtyMinX < dirtyMaxX && dirtyMinY < dirtyMaxY else { return nil }
-                return CGRect(
-                    x: dirtyMinX,
-                    y: dirtyMinY,
-                    width: dirtyMaxX - dirtyMinX,
-                    height: dirtyMaxY - dirtyMinY)
+                return dirty.cgRects(width: framebufferWidth, height: framebufferHeight)
             }
         }
     }

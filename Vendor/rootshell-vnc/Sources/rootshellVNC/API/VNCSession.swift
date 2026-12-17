@@ -1066,8 +1066,9 @@ public final class VNCSession {
     private var appleLoginVisionLastAttemptNanos: UInt64 = 0
     @ObservationIgnored
     private var appleLoginVisionGeneration: UInt64 = 0
+    /// A visual lock can persist even when the server reports no LoginWindow.
     @ObservationIgnored
-    private var appleLoginVisionDetected = false
+    public private(set) var appleLoginVisionDetected = false
     @ObservationIgnored
     private var appleLoginVisionPromptOffered = false
     @ObservationIgnored
@@ -3845,6 +3846,13 @@ public final class VNCSession {
     public var tcpDialAttempts = 3
     public private(set) var receivedGreetingOnFailedDial = false
 
+    /// Only present during a negotiated, silent UDP startup on live TCP.
+    public func silentUDPProbeStart() async -> ContinuousClock.Instant? {
+        guard let transportSession else { return nil }
+        let start = await transportSession.silentUDPProbeStart
+        return self.transportSession === transportSession ? start : nil
+    }
+
     public func startupProgress() async -> (
         greeted: Bool, authenticatedAt: ContinuousClock.Instant?, lastByte: ContinuousClock.Instant?
     ) {
@@ -4249,10 +4257,6 @@ public final class VNCSession {
             if let retainedPixelBuffer = surface.makeRetainedPixelBufferForReading() {
                 considerAppleLoginVisionFrame(
                     .pixelBuffer(retainedPixelBuffer),
-                    source: source)
-            } else if let snapshotImage = surface.makeCGImage() {
-                considerAppleLoginVisionFrame(
-                    .image(snapshotImage),
                     source: source)
             }
         }
@@ -4841,25 +4845,23 @@ public final class VNCSession {
                     // A one-picture stream with no source after the grace is
                     // a profile rejection only when the capture is too big for
                     // one picture; four tiles on a smaller one overrun the cap.
-                    if sources == 1, decoded == 0, tick >= Self.mediaSourceStartupGrace,
-                       await transport.videoSourceCount == 0,
-                       await transport.appleMediaCaptureExceedsOnePicture {
-                        self?.forceMediaBootstrapReconnect(
-                            reason: "one-picture profile produced no video source",
-                            retryTilesPerFrame: 4)
-                        return
-                    }
-                    // Not one video packet: the UDP media path does not work
-                    // here, and only Standard can show anything.
                     if decoded == 0, tick >= Self.mediaSourceStartupGrace,
                        await transport.videoSourceCount == 0 {
-                        if let onFailure = self?.onMediaBootstrapFailure {
+                        let oversized = await transport.appleMediaCaptureExceedsOnePicture
+                        guard let self, self.transportSession === transport, self.connectionState.isConnected,
+                              m.isStreamActive, m.currentMediaGeneration == startingMediaGeneration,
+                              m.decodeProgress.streamGeneration == streamGeneration else { return }
+                        if sources == 1, oversized {
+                            self.forceMediaBootstrapReconnect(
+                                reason: "one-picture profile produced no video source",
+                                retryTilesPerFrame: 4)
+                            return
+                        }
+                        if let onFailure = self.onMediaBootstrapFailure {
                             onFailure("no video reached this device")
                             return
                         }
-                        if self?.fallBackToStandard(reason: "no video reached this device") == true {
-                            return
-                        }
+                        if self.fallBackToStandard(reason: "no video reached this device") { return }
                     }
                     guard firAttempts < 3,
                           await transport.isReadyForVideoKeyframeRecovery() || tick >= 6,
@@ -5277,7 +5279,9 @@ public final class VNCSession {
                             if numberOfTiles == 1, decoded == 0, attempt >= 3,
                                await transport.videoSourceCount == 0 {
                                 await MainActor.run { [weak self] in
-                                    self?.forceMediaBootstrapReconnect(
+                                    guard let self, self.transportSession === transport, self.connectionState.isConnected,
+                                          manager.isStreamActive, manager.currentMediaGeneration == generation else { return }
+                                    self.forceMediaBootstrapReconnect(
                                         reason: "one-picture reconfiguration produced no video source",
                                         retryTilesPerFrame: 4)
                                 }

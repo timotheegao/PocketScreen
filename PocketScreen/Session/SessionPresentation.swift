@@ -69,27 +69,18 @@ enum MatchClientViewport {
         return visible.isNull ? .zero : visible.size
     }
 
-    static func target(for viewport: CGSize, isPad: Bool = false) -> RemoteDisplaySize? {
-        RemoteDisplaySize.matching(viewSize: viewport, expandsSmallWorkspaces: !isPad)
+    static func target(for viewport: CGSize, isPad: Bool = false,
+                       constrainedFramebuffer: Bool = false) -> RemoteDisplaySize? {
+        RemoteDisplaySize.matching(viewSize: viewport, expandsSmallWorkspaces: !isPad,
+                                   constrainedFramebuffer: constrainedFramebuffer)
     }
 }
 
-/// DisplayInfo2 cannot distinguish a normal user's lock screen from an
-/// unlocked desktop. Confirm the Mac menu bar on a complete picture when a
-/// resize is needed. Full-screen apps can hide it; the viewer can confirm then.
+/// OCR is supplementary lock evidence. Only a retained surface crosses to
+/// the utility task. Crop the selected display before downsampling.
 enum DesktopEvidence: @unchecked Sendable {
     case image(CGImage)
     case video(CVPixelBuffer)
-
-    @MainActor init?(_ frame: VNCPresentedFrame?) {
-        switch frame {
-        case .image(let image): self = .image(image)
-        case .surfaces(let surfaces):
-            guard surfaces.count == 1, let first = surfaces.first else { return nil }
-            self = .video(first.pixelBuffer)
-        case nil: return nil
-        }
-    }
 
     private static let signatureContext = CIContext(options: [.cacheIntermediates: false])
 

@@ -60,6 +60,9 @@ public struct TransportStatistics: Sendable, Equatable {
     // Apple media (High Performance) path, all zero in standard mode.
     public let mediaBytesReceived: UInt64
     public let mediaPacketsReceived: UInt64
+    /// Measured before SRTP validation, so pre-key UDP still counts.
+    public let udpProbeStarted: ContinuousClock.Instant?
+    public let receivedMediaDatagram: Bool
     public let audioPacketsReceived: UInt64
     /// Packets confirmed lost after the reorder window expired.
     public let packetsLostCumulative: UInt64
@@ -75,6 +78,13 @@ public struct TransportStatistics: Sendable, Equatable {
     public let framebufferBytesReceived: UInt64
     public let framebufferUpdateCount: UInt64
     public let framebufferRectCount: UInt64
+    /// Transport-to-decoder credit, excluding kernel buffers and framing.
+    public let outstandingUpdates: Int
+    public let outstandingBytes: Int
+    public let peakOutstandingUpdates: Int
+    public let peakOutstandingBytes: Int
+    public let peakStreamUpdates: Int
+    public let directUpdates: Int
     /// Content-rectangle traffic by encoding, sorted by bytes descending.
     public let encodingUsage: [EncodingUsage]
 

@@ -471,11 +471,9 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
 
         // Return transport credit immediately on decode completion so TCP
         // reads of subsequent refinement bands overlap with presentation.
-        if isCurrent {
-            Task {
-                try? await transport.finishDirectFramebufferUpdate()
-            }
-        }
+        // Credit belongs to the emitting transport even if its renderer
+        // was retired while this batch waited on the serial queue.
+        Task { try? await transport.finishDirectFramebufferUpdate() }
         guard isCurrent else { return }
 
         let effectiveWidth = result.resizedWidth.map(Int.init) ?? fbWidth

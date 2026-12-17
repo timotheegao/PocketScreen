@@ -87,9 +87,10 @@ public final class FramebufferRenderer: @unchecked Sendable {
     /// Apply a rectangle update to the framebuffer.
     /// `data` contains the encoding-specific payload.
     public func applyRect(rect: FramebufferRect, data: Data) throws {
-        if let dirty = try applyRectTrackingDirty(rect: rect, data: data) {
+        let dirty = try applyRectTrackingDirty(rect: rect, data: data)
+        if !dirty.isEmpty {
             surfacePool.recordDirtyRects(
-                [dirty],
+                dirty,
                 width: framebuffer.width,
                 height: framebuffer.height)
         }
@@ -98,46 +99,36 @@ public final class FramebufferRenderer: @unchecked Sendable {
     private func applyRectTrackingDirty(
         rect: FramebufferRect,
         data: Data
-    ) throws -> CGRect? {
+    ) throws -> [CGRect] {
         switch rect.encoding {
         case .raw:
             rawDecoder.render(
                 rect: rect, data: data,
                 to: framebuffer, pixelFormat: pixelFormat
             )
-            return CGRect(
-                x: Int(rect.x), y: Int(rect.y),
-                width: Int(rect.width), height: Int(rect.height))
         case .zlib:
             try zlibDecoder.render(
                 rect: rect, data: data,
                 to: framebuffer, pixelFormat: pixelFormat
             )
-            return CGRect(
-                x: Int(rect.x), y: Int(rect.y),
-                width: Int(rect.width), height: Int(rect.height))
         case .zrle:
             try zrleDecoder.render(
                 rect: rect, data: data,
                 to: framebuffer, pixelFormat: pixelFormat
             )
-            return CGRect(
-                x: Int(rect.x), y: Int(rect.y),
-                width: Int(rect.width), height: Int(rect.height))
         case .tight:
             try tightDecoder.render(
                 rect: rect, data: data,
                 to: framebuffer, pixelFormat: pixelFormat
             )
-            return CGRect(
-                x: Int(rect.x), y: Int(rect.y),
-                width: Int(rect.width), height: Int(rect.height))
         case .appleMultiVariantScreenshare:
             return try appleDCTDecoder.render(
                 rect: rect, payload: data, to: framebuffer)
         default:
             throw RenderingError.unsupportedEncoding(rect.encoding)
         }
+        return [CGRect(x: Int(rect.x), y: Int(rect.y),
+                       width: Int(rect.width), height: Int(rect.height))]
     }
 
     /// Apply every rectangle in one server update in wire order and snapshot
@@ -209,7 +200,7 @@ public final class FramebufferRenderer: @unchecked Sendable {
                 }
 
             case .lastRect, .encryptionInfo, .serverDisplayInfo,
-                 .mediaStreamOffer, .mediaStreamAnswer:
+                 .mediaStreamOffer, .mediaStreamAnswer, .appleH264:
                 break
 
             case .unknown(1100):
@@ -225,7 +216,7 @@ public final class FramebufferRenderer: @unchecked Sendable {
 
             default:
                 do {
-                    if let dirty = try applyRectTrackingDirty(rect: rect, data: data) {
+                    for dirty in try applyRectTrackingDirty(rect: rect, data: data) {
                         dirtyRegion.insert(
                             dirty,
                             boundsWidth: framebuffer.width,

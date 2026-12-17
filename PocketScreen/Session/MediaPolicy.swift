@@ -15,7 +15,7 @@ enum MediaPolicy {
 
     static func resolve(_ preference: BandwidthPreference, route: RouteKind, path: PathSnapshot) -> ResolvedBandwidth {
         switch preference {
-        case .auto: route == .tailscale || path.isExpensive ? .constrained : .full
+        case .auto: route == .tailscale || path.isExpensive || path.cellular || path.isConstrained ? .constrained : .full
         case .full: .full
         case .constrained: .constrained
         }
@@ -37,5 +37,38 @@ enum MediaPolicy {
              bandwidth: resolve(preferences.bandwidthPreference, route: route, path: path),
              fullBandwidthPixelLimit: preferences.displaySizingMode == .physical
                  && preferences.bandwidthPreference == .auto ? fullProfilePixelBudget : nil)
+    }
+}
+
+/// In-memory only. A failed probe belongs to one host, selected route and
+/// network. Its TTL applies to new connections, never to an active session.
+struct UDPReachability {
+    private struct Failure {
+        let endpoint: RouteEndpoint
+        let path: PathSnapshot
+        let expires: ContinuousClock.Instant
+    }
+    private var failures: [Failure] = []
+    private var current: Failure?
+
+    mutating func begin(_ endpoint: RouteEndpoint, path: PathSnapshot, now: ContinuousClock.Instant = .now) {
+        failures.removeAll { $0.path != path || $0.expires <= now }
+        current = failures.first { $0.endpoint == endpoint }
+    }
+
+    mutating func mark(_ endpoint: RouteEndpoint, path: PathSnapshot, now: ContinuousClock.Instant = .now) {
+        retry(endpoint)
+        let failure = Failure(endpoint: endpoint, path: path, expires: now + .seconds(300))
+        current = failure
+        failures.append(failure)
+    }
+
+    mutating func retry(_ endpoint: RouteEndpoint) {
+        failures.removeAll { $0.endpoint == endpoint }
+        if current?.endpoint == endpoint { current = nil }
+    }
+
+    func blocked(_ endpoint: RouteEndpoint, path: PathSnapshot) -> Bool {
+        current?.endpoint == endpoint && current?.path == path
     }
 }

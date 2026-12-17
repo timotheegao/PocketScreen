@@ -2,6 +2,12 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 14
+
+- Reconnect securely in Standard after 2.6 seconds without UDP traffic following media setup. Remember silent routes for five minutes and keep the current session in Standard through unlock and display changes.
+- Pace Standard updates according to the bitrate setting. Data Saver requests a smaller 1× desktop with Match Window, including when the Mac menu bar is hidden.
+- Downsample lock screen images in the background and copy only the affected tiles for sparse refinements on large desktops.
+
 ## 1.3 · Build 13
 
 - Reconnect in Standard with fresh encryption keys when the Mac locks or High Performance video stalls. On Tailscale, switch after six seconds without a first picture.
