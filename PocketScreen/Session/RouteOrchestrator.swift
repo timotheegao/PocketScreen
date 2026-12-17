@@ -34,6 +34,7 @@ struct RouteOrchestrator {
     func connect(
         _ profile: MacProfile, isCurrent: () -> Bool, password: () throws -> String,
         didFail: (RouteKind?) -> Void = { _ in },
+        didRetryGreeting: (Bool) -> Void = { _ in },
         handoff: (RouteEndpoint, VNCSecurityPolicy, String) async throws -> Void
     ) async throws {
         try checkCurrent(isCurrent)
@@ -114,6 +115,7 @@ struct RouteOrchestrator {
                     }
                 case .offered(let endpoint, let offer):
                     didFail(endpoint.kind)
+                    didRetryGreeting(offer.retriedGreeting)
                     return (endpoint, try select(offer, profile.securityPreference))
                 case .failed(let attempt, let error, let endpoint):
                     guard error.isTransportFailure else {

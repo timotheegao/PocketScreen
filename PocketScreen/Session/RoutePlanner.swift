@@ -52,7 +52,7 @@ enum RouteCandidate: Equatable, Sendable {
     case address(RouteEndpoint)
 
     var timeout: Duration {
-        if case .address(let endpoint) = self, endpoint.kind == .tailscale { return .seconds(5) }
+        if case .address(let endpoint) = self, endpoint.kind == .tailscale { return .seconds(9) }
         return .seconds(2)
     }
 }
@@ -122,7 +122,7 @@ struct EndpointResolver: Sendable {
 
 enum SessionError: LocalizedError, Equatable {
     case noRoute, unreachable, connectionRefused, timeout, permissionDenied, invalidBanner, unsupportedSecurity
-    case wifiOrAddressRequired, handshakeFailed, missingPassword, fixedCredentialField, authentication, disconnected
+    case screenUpdateTimeout, wifiOrAddressRequired, handshakeFailed, missingPassword, fixedCredentialField, authentication, disconnected
 
     var isTransportFailure: Bool {
         switch self {
@@ -138,6 +138,7 @@ enum SessionError: LocalizedError, Equatable {
         case .unreachable: String(localized: "Make sure your Mac is on with Screen Sharing enabled, then check the network and port.")
         case .connectionRefused: String(localized: "The Mac refused the connection. Check that Screen Sharing is on.")
         case .timeout: String(localized: "The connection timed out. Check your network and try again.")
+        case .screenUpdateTimeout: String(localized: "The Mac accepted the connection but didn’t finish sending a screen update. Try waking its display, then reconnect.")
         case .permissionDenied: String(localized: "Allow PocketScreen to access the local network in Settings, or connect using Tailscale.")
         case .invalidBanner: String(localized: "This address doesn’t support the expected screen sharing protocol. Check the address and port.")
         case .unsupportedSecurity: String(localized: "This Mac doesn’t offer the selected sign-in method. Check your sign-in settings.")

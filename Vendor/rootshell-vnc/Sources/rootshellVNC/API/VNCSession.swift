@@ -2401,6 +2401,7 @@ public final class VNCSession {
             await updateRemoteDisplayRegions(layout.screens)
 
         case .mediaStreamOffer(let offer):
+            guard configuration.videoQualityMode == .adaptive else { return }
             noteAppleServerProtocolObserved()
             logger.info(
                 "Media stream offer: stream=\(offer.streamID) type=\(offer.messageType ?? 0) "
@@ -2428,6 +2429,10 @@ public final class VNCSession {
             logger.info("Apple media UDP started on local port \(localPort)")
 
         case .appleMediaUnavailable(let reason):
+            if let onMediaBootstrapFailure, transportPicture != .video {
+                onMediaBootstrapFailure(reason)
+                return
+            }
             stepDownHighPerformance(reason: reason)
 
         case .appleMediaControlRecord:
@@ -3812,15 +3817,39 @@ public final class VNCSession {
         return fallBackToStandard(reason: reason)
     }
 
-    /// Leave High Performance for this session and reconnect in Standard,
-    /// keeping the display sizing. Returns whether the fallback started.
+    /// Return to TCP framebuffer updates while preserving RFB authentication.
+    @discardableResult
+    public func useStandardFramebufferOnCurrentConnection() -> Bool {
+        guard connectionState.isConnected, configuration.videoQualityMode == .adaptive,
+              diagnostics.clientVersion?.isApple == true, let transport = transportSession else { return false }
+        configuration.videoQualityMode = .standard
+        configuration.enableHighPerformanceMode = false
+        isHighPerformanceMode = false
+        diagnostics.isHighPerformanceMode = false
+        activeVideoBandwidth = nil
+        if transportPicture == .video { transportPicture = nil }
+        invalidateVideoBandCoalescers()
+        videoStreamManager?.stopStream()
+        videoStreamManager = nil
+        secondaryVideoStreamManager?.stopStream()
+        secondaryVideoStreamManager = nil
+        stopRemoteAudio()
+        appleMediaPlaybackSynchronizer = nil
+        Task { [weak self] in
+            do {
+                try await transport.useStandardFramebuffer()
+            } catch {
+                guard self?.transportSession === transport else { return }
+                let failure = (error as? VNCProtocolError) ?? .ioError(error.localizedDescription)
+                await transport.terminateFromSessionConsumer(failure, origin: "framebuffer fallback")
+            }
+        }
+        return true
+    }
+
     @discardableResult
     private func fallBackToStandard(reason: String) -> Bool {
-        guard configuration.videoQualityMode == .adaptive,
-              highPerformanceFallbackReason == nil else { return false }
-        var standard = configuration
-        standard.videoQualityMode = .standard
-        guard reconnect(with: standard) else { return false }
+        guard useStandardFramebufferOnCurrentConnection() else { return false }
         highPerformanceFallbackReason = reason
         logger.warning("Continuing in Standard: \(reason)")
         return true
@@ -3835,12 +3864,23 @@ public final class VNCSession {
             serverKey: transportServerKey)
     }
 
+    /// Progress while the viewer waits for authentication or its first picture.
+    public var tcpDialAttempts = 3
+    public private(set) var receivedGreetingOnFailedDial = false
+
+    public func startupProgress() async -> (
+        greeted: Bool, authenticatedAt: ContinuousClock.Instant?, lastByte: ContinuousClock.Instant?
+    ) {
+        await transportSession?.startupProgress() ?? (false, nil, nil)
+    }
+
     private func establishTransport(credentials: VNCCredentials) async throws {
         let revision = dialRevision
         let serverKey = "\(credentials.host):\(credentials.port)"
         await Self.transportRetirementRegistry.waitForPendingRetirement(serverKey: serverKey)
         try Task.checkCancellation()
         guard !intentionallyDisconnected, dialRevision == revision else { throw CancellationError() }
+        receivedGreetingOnFailedDial = false
         transportServerKey = serverKey
         // A custom transport is built fresh here for every attempt: the
         // reconnect loop lands on this path per retry, and the provider
@@ -3877,6 +3917,7 @@ public final class VNCSession {
             fullBandwidthPixelLimit: configuration.fullBandwidthPixelLimit,
             serverRendersCursor: cursorRendering == .server,
             connection: customConnection,
+            tcpDialAttempts: tcpDialAttempts,
             datagramProvider: configuration.datagramProvider,
             securityPolicy: configuration.securityPolicy,
             certificateValidationHandler: configuration.certificateValidationHandler)
@@ -3905,7 +3946,13 @@ public final class VNCSession {
             throw CancellationError()
         }
         startEventProcessing(transport: transport)
-        try await transport.connectReportingAppleClipboardReplies()
+        do {
+            try await transport.connectReportingAppleClipboardReplies()
+        } catch {
+            let greeted = await transport.startupProgress().greeted
+            if transportSession === transport { receivedGreetingOnFailedDial = greeted }
+            throw error
+        }
     }
 
     /// - Parameters:
@@ -4828,10 +4875,14 @@ public final class VNCSession {
                     // Not one video packet: the UDP media path does not work
                     // here, and only Standard can show anything.
                     if decoded == 0, tick >= Self.mediaSourceStartupGrace,
-                       await transport.videoSourceCount == 0,
-                       self?.fallBackToStandard(
-                           reason: "no video reached this device") == true {
-                        return
+                       await transport.videoSourceCount == 0 {
+                        if let onFailure = self?.onMediaBootstrapFailure {
+                            onFailure("no video reached this device")
+                            return
+                        }
+                        if self?.fallBackToStandard(reason: "no video reached this device") == true {
+                            return
+                        }
                     }
                     guard firAttempts < 3,
                           await transport.isReadyForVideoKeyframeRecovery() || tick >= 6,

@@ -133,7 +133,7 @@ struct RoutePlannerTests {
                 #expect(remaining <= .seconds(2) && remaining > .zero)
                 throw failure
             }
-            #expect(remaining > .seconds(2) && remaining <= .seconds(5))
+            #expect(remaining > .seconds(2) && remaining <= .seconds(9))
             return offer
         })
         var profile = profile

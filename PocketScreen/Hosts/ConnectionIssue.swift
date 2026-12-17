@@ -22,6 +22,9 @@ struct ConnectionIssue: Equatable {
         case .timeout:
             title = String(localized: "Connection Timed Out")
             suggestion = networkHint
+        case .screenUpdateTimeout:
+            title = String(localized: "Screen Update Timed Out")
+            suggestion = error.errorDescription ?? ""
         case .unreachable:
             title = String(localized: "Mac Unreachable")
             suggestion = networkHint

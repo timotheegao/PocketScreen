@@ -2,6 +2,11 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 12
+
+- Retry once when the first connection stalls before the Mac answers. Give large first screen updates more time while data is arriving.
+- Switch to Standard on the existing connection when UDP video stalls or the Mac reports its lock screen.
+
 ## 1.3 · Build 11
 
 - Preserve trackpad clicks and long presses during small finger movements. Start pointer travel at the gesture threshold to avoid an initial jump.

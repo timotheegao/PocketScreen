@@ -57,8 +57,8 @@ final class RootshellSessionClient: RemoteSessionClient {
     }
     private(set) var presentation = CanvasPresentation()
 
-    init(routes: RouteOrchestrator = RouteOrchestrator(), firstPictureTimeout: Duration = .seconds(14),
-         reconnectTimeout: Duration = .seconds(18)) {
+    init(routes: RouteOrchestrator = RouteOrchestrator(), firstPictureTimeout: Duration = .seconds(30),
+         reconnectTimeout: Duration = .seconds(9)) {
         self.routes = routes
         self.firstPictureTimeout = firstPictureTimeout
         self.reconnectTimeout = reconnectTimeout
@@ -144,11 +144,22 @@ final class RootshellSessionClient: RemoteSessionClient {
         reconcileAudio()
         let generation = connectionID
         let task = Task {
+            var retriedGreeting = false
             try await routes.connect(profile, isCurrent: { self.connectionID == generation }, password: password,
-                                     didFail: { self.failedRoute = $0 }) {
-                endpoint, policy, secret in
-                try await self.establish(endpoint, policy: policy, username: profile.username,
-                                         password: secret, generation: generation)
+                                     didFail: { self.failedRoute = $0 },
+                                     didRetryGreeting: { retriedGreeting = $0 }) { endpoint, policy, secret in
+                do {
+                    try await self.establish(endpoint, policy: policy, username: profile.username,
+                                             password: secret, generation: generation)
+                } catch let failure as PreGreetingFailure {
+                    guard !retriedGreeting else { throw failure.error }
+                    self.session?.disconnect()
+                    try await Task.sleep(for: RFBPreflightClient.retryBackoff)
+                    do {
+                        try await self.establish(endpoint, policy: policy, username: profile.username,
+                                                 password: secret, generation: generation)
+                    } catch let retry as PreGreetingFailure { throw retry.error }
+                }
             }
         }
         connecting = task
@@ -214,13 +225,39 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func armReconnectDeadline(_ active: VNCSession) {
         reconnectDeadline?.cancel()
         guard canvasActive else { return }
-        let timeout = reconnectTimeout
         reconnectDeadline = Task { [weak self, weak active] in
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled, let self, let active, self.session === active,
+            guard let self, let active else { return }
+            let failure = await self.waitForStartupDeadline(active, greetingBudget: self.reconnectTimeout)
+            guard let failure, !Task.isCancelled, self.session === active,
                   case .reconnecting = self.state else { return }
-            self.retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
+            self.retireSession(terminal: .failed(failure), reason: .blocked(failure))
         }
+    }
+
+    private func waitForStartupDeadline(_ active: VNCSession, greetingBudget: Duration) async -> SessionError? {
+        let start = ContinuousClock.now
+        var deadline = start + greetingBudget
+        while !Task.isCancelled {
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return nil }
+            let progress = await active.startupProgress()
+            let failure: SessionError
+            if let authenticated = progress.authenticatedAt {
+                deadline = pictureDeadline(start: authenticated, lastByte: progress.lastByte)
+                failure = .screenUpdateTimeout
+            } else if progress.greeted {
+                deadline = min(start + .seconds(45), (progress.lastByte ?? start) + .seconds(20))
+                failure = .handshakeFailed
+            } else {
+                failure = .timeout
+            }
+            if deadline <= .now { return failure }
+        }
+        return nil
+    }
+
+    private func pictureDeadline(start: ContinuousClock.Instant, lastByte: ContinuousClock.Instant?) -> ContinuousClock.Instant {
+        min(start + .seconds(60), max(start, lastByte ?? start) + firstPictureTimeout)
     }
 
     private func invalidateTransport() {
@@ -260,6 +297,9 @@ final class RootshellSessionClient: RemoteSessionClient {
         evidence.observe(report: facts.3, prompt: facts.4)
         let lock = lockSignal.isLocked
         if lock && !lockIndicated {
+            if performanceMode == .autoHighPerformance && active.configuration.videoQualityMode == .standard {
+                recovery.fellBackForLock()
+            }
             approvedTarget = nil
             active.cancelPendingDisplayResize()
             displayCheck?.cancel()
@@ -272,7 +312,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         reconcileAudio()
         reconcileClipboard()
         if lock, active.configuration.videoQualityMode == .adaptive {
-            if reconnectStandard(active) { recovery.fellBackForLock() }
+            fallBackToStandard(active, forLock: true)
             return
         }
         if isInputReady {
@@ -290,29 +330,47 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func armMediaDeadline(_ active: VNCSession) {
         mediaDeadline?.cancel()
         guard canvasActive, !isInputReady else { mediaDeadline = nil; return }
+        let start = ContinuousClock.now
+        let adaptive = active.configuration.videoQualityMode == .adaptive
+        let budget = adaptive ? min(.seconds(10), firstPictureTimeout) : firstPictureTimeout
         mediaDeadline = Task { [weak self, weak active] in
-            try? await Task.sleep(for: self?.firstPictureTimeout ?? .seconds(14))
-            guard !Task.isCancelled, let self, let active, self.session === active,
-                  self.canvasActive, active.connectionState.isConnected, !self.isInputReady else { return }
-            if active.configuration.videoQualityMode == .adaptive {
-                self.mediaFailed(active)
-            } else {
-                self.retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
+            var deadline = start + budget
+            while !Task.isCancelled {
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard let self, let active, self.session === active, self.canvasActive,
+                      active.connectionState.isConnected, !self.isInputReady else { return }
+                let progress = await active.startupProgress()
+                guard !Task.isCancelled, self.session === active, !self.isInputReady else { return }
+                deadline = self.pictureDeadline(start: start, lastByte: progress.lastByte)
+                let nativeMedia = active.getDiagnostics().clientVersion?.isApple == true
+                let receivedBytes = progress.lastByte.map { $0 > start } ?? false
+                if adaptive && (nativeMedia || !receivedBytes || deadline <= .now) {
+                    self.fallBackToStandard(active, forLock: self.lockIndicated)
+                    return
+                }
+                if deadline <= .now {
+                    self.retireSession(terminal: .failed(.screenUpdateTimeout), reason: .blocked(.screenUpdateTimeout))
+                    return
+                }
             }
         }
     }
 
-    private func mediaFailed(_ active: VNCSession) {
+    private func fallBackToStandard(_ active: VNCSession, forLock: Bool) {
         guard session === active, active.configuration.videoQualityMode == .adaptive else { return }
-        if reconnectStandard(active) {
-            recovery.fellBackForMedia()
-        } else if active.connectionState.isConnected {
-            retireSession(terminal: .failed(.timeout), reason: .blocked(.timeout))
+        // Cancel pending input even when the session keeps the same TCP stream.
+        releaseInput(active)
+        active.setRemoteAudioPlaybackAllowed(false)
+        if active.useStandardFramebufferOnCurrentConnection() {
+            invalidateTransport()
+            armMediaDeadline(active)
+        } else if !reconnect(active, preferences: preferences, forceStandard: true) {
+            retireSession(terminal: .failed(.screenUpdateTimeout), reason: .blocked(.screenUpdateTimeout))
+            return
         }
-    }
-
-    private func reconnectStandard(_ active: VNCSession) -> Bool {
-        reconnect(active, preferences: preferences, forceStandard: true)
+        if forLock { recovery.fellBackForLock() }
+        else { recovery.fellBackForMedia() }
     }
 
     private func plan(_ preferences: SessionPreferences, forceStandard: Bool, route: RouteKind) -> MediaPolicy.Plan {
@@ -584,6 +642,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
     }
 
+    private struct PreGreetingFailure: Error { let error: SessionError }
+
     private func establish(
         _ endpoint: RouteEndpoint, policy: VNCSecurityPolicy, username: String, password: String,
         generation: UUID
@@ -606,6 +666,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         )
         configuration.fullBandwidthPixelLimit = plan.fullBandwidthPixelLimit
         let session = VNCSession(configuration: configuration)
+        session.tcpDialAttempts = 1
         session.setRemoteAudioPlaybackAllowed(false)
         self.session = session
         self.endpoint = endpoint
@@ -626,7 +687,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             }
         }
         session.onMediaBootstrapFailure = { [weak self, weak session] _ in
-            if let session { self?.mediaFailed(session) }
+            if let self, let session { self.fallBackToStandard(session, forLock: self.lockIndicated) }
         }
         session.allowsDisplayResize = { [weak self, weak session] in
             guard let self, let session, self.session === session, self.state == .connected, self.canvasActive,
@@ -634,7 +695,7 @@ final class RootshellSessionClient: RemoteSessionClient {
                   let approved = self.approvedTarget else { return false }
             return approved == self.viewportTarget
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        var startupFailure: SessionError?
         let handshake = Task {
             try Task.checkCancellation()
             try await session.connect(credentials: VNCCredentials(
@@ -645,7 +706,9 @@ final class RootshellSessionClient: RemoteSessionClient {
             }
         }
         let timeout = Task {
-            try await Task.sleep(until: deadline, clock: .continuous)
+            guard let failure = await self.waitForStartupDeadline(session, greetingBudget: .seconds(9)),
+                  !Task.isCancelled, !session.connectionState.isConnected else { return }
+            startupFailure = failure
             handshake.cancel()
             session.disconnect()
         }
@@ -661,13 +724,16 @@ final class RootshellSessionClient: RemoteSessionClient {
         } catch {
             try Task.checkCancellation()
             if connectionID != generation { throw CancellationError() }
-            if ContinuousClock.now >= deadline { throw SessionError.timeout }
-            throw Self.handshakeError(session.lastError, fallback: error)
+            let failure = startupFailure ?? Self.handshakeError(session.lastError, fallback: error)
+            if failure == .timeout || (failure == .unreachable && !session.receivedGreetingOnFailedDial) {
+                throw PreGreetingFailure(error: failure)
+            }
+            throw failure
         }
         guard connectionID == generation else { throw CancellationError() }
         if case .reconnecting = session.connectionState { return }
         guard session.connectionState.isConnected else {
-            if ContinuousClock.now >= deadline { throw SessionError.timeout }
+            if let startupFailure { throw startupFailure }
             throw Self.handshakeError(session.lastError, fallback: nil)
         }
     }

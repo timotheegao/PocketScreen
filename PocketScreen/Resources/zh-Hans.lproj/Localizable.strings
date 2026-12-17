@@ -53,6 +53,8 @@
 "Connection Method" = "连接方式";
 "Connection Route" = "当前路线";
 "Connection Timed Out" = "连接 Mac 超时";
+"Screen Update Timed Out" = "屏幕画面更新超时";
+"The Mac accepted the connection but didn’t finish sending a screen update. Try waking its display, then reconnect." = "Mac 已接受连接，但未能完成屏幕画面传输。请唤醒 Mac 的显示器，然后重新连接。";
 "Control" = "Control";
 "Couldn’t Complete the Action" = "无法完成操作";
 "Couldn’t Fill Password" = "无法填入密码";

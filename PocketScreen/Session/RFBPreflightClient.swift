@@ -1,10 +1,12 @@
 import Foundation
 import Network
 import RFBProtocol
+import Synchronization
 
 struct RFBSecurityOffer: Equatable, Sendable {
     let version: ProtocolVersion
     let types: [SecurityType]
+    var retriedGreeting = false
 
     func policy(for preference: SecurityMethodPreference) throws -> VNCSecurityPolicy {
         let choices: [(SecurityType, VNCSecurityPolicy)] = switch preference {
@@ -28,7 +30,27 @@ struct RFBSecurityOffer: Equatable, Sendable {
 }
 
 struct RFBPreflightClient: Sendable {
+    private final class Greeting: Sendable { let received = Mutex(false) }
+
+    static let retryBackoff: Duration = .milliseconds(1250)
+
     func probe(_ endpoint: RouteEndpoint, deadline: ContinuousClock.Instant) async throws -> RFBSecurityOffer {
+        let budget = ContinuousClock.now.duration(to: deadline)
+        let greeting = Greeting()
+        do {
+            return try await probeOnce(endpoint, deadline: deadline, greeting: greeting)
+        } catch let error as SessionError where !greeting.received.withLock({ $0 })
+            && (error == .timeout || error == .unreachable) && budget > .zero {
+            try await Task.sleep(for: Self.retryBackoff)
+            var offer = try await probeOnce(endpoint, deadline: .now + budget, greeting: greeting)
+            offer.retriedGreeting = true
+            return offer
+        }
+    }
+
+    private func probeOnce(
+        _ endpoint: RouteEndpoint, deadline: ContinuousClock.Instant, greeting: Greeting
+    ) async throws -> RFBSecurityOffer {
         try await ProbeSocket.run(endpoint.networkEndpoint, deadline: deadline) { connection, finish in
             let banners = [ProtocolVersion.apple, .v3_8, .v3_7].map { $0.wireBytes() }
             ProbeSocket.receive(ProtocolVersion.wireSize, on: connection, validPrefix: { prefix in
@@ -41,6 +63,7 @@ struct RFBPreflightClient: Sendable {
                           bytes == version.wireBytes() else {
                         throw SessionError.invalidBanner
                     }
+                    greeting.received.withLock { $0 = true }
                     connection.send(content: version.wireBytes(), completion: .contentProcessed { error in
                         if let error {
                             finish(.failure(ProbeSocket.translate(error, on: connection)))

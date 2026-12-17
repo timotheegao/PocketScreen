@@ -73,6 +73,7 @@ public actor TCPConnection: RFBConnection {
 
     /// User-space read buffer. RFB parsing does many small field-sized reads,
     /// so a single channel read is shared across subsequent parser requests.
+    package private(set) var lastReceivedByte: ContinuousClock.Instant?
     private var receiveBuffer = Data()
     private var receiveOffset = 0
     private static let compactionThreshold = 64 * 1024
@@ -125,10 +126,10 @@ public actor TCPConnection: RFBConnection {
         }
     }
 
-    public init(host: String, port: UInt16) {
+    public init(host: String, port: UInt16, maxDialAttempts: Int = 3) {
         self.init(
             host: host, port: port,
-            maxDialAttempts: 3,
+            maxDialAttempts: maxDialAttempts,
             dialRetryBackoffNanos: 1_000_000_000,
             connectTimeoutSeconds: 10)
     }
@@ -156,6 +157,7 @@ public actor TCPConnection: RFBConnection {
     public func connect() async throws {
         guard channel == nil else { return }
         isClosing = false
+        lastReceivedByte = nil
         receiveBuffer.removeAll(keepingCapacity: true)
         receiveOffset = 0
 
@@ -367,6 +369,7 @@ public actor TCPConnection: RFBConnection {
                 channel.read()
             }
             if !data.isEmpty {
+                lastReceivedByte = .now
                 if bufferedByteCount == 0 {
                     receiveBuffer = data
                     receiveOffset = 0

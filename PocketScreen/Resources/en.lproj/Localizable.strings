@@ -53,6 +53,8 @@
 "Connection Method" = "Connection Method";
 "Connection Route" = "Connection Route";
 "Connection Timed Out" = "Connection Timed Out";
+"Screen Update Timed Out" = "Screen Update Timed Out";
+"The Mac accepted the connection but didn’t finish sending a screen update. Try waking its display, then reconnect." = "The Mac accepted the connection but didn’t finish sending a screen update. Try waking its display, then reconnect.";
 "Control" = "Control";
 "Couldn’t Complete the Action" = "Couldn’t Complete the Action";
 "Couldn’t Fill Password" = "Couldn’t Fill Password";
