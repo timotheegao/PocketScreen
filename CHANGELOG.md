@@ -2,6 +2,10 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.3 · Build 15
+
+- Refresh the entire Standard desktop once after a display resize so that static areas and fine details appear correctly after rotation or a window size change.
+
 ## 1.3 · Build 14
 
 - Reconnect securely in Standard after 2.6 seconds without UDP traffic following media setup. Remember silent routes for five minutes and keep the current session in Standard through unlock and display changes.

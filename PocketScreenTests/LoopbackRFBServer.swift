@@ -46,6 +46,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
 
     enum AppleDesktop: Sendable {
         case blackholeMedia, oneDatagram, silentMedia, lockedBeforeKey, slow5K, silentStandard, tiled, dct, streaming, pressure
+        case physicalResize
     }
 
     enum Input: Equatable {
@@ -79,6 +80,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var intervals: [UInt16] = []
         var selected: [UInt16] = []
         var modes: [[UInt16]] = []
+        var resizeSeeds: [Input] = []
         var competingRequests = 0
         var pushed = 0
         var releases = 0
@@ -497,7 +499,8 @@ private extension LoopbackRFBServer {
         let udp = media ? try offerBlackhole(client, stream: stream) : nil
         defer { if let udp { Darwin.close(udp) } }
         var updates = 0
-        var subscribed = false
+        var subscription: Data?
+        var pendingSeed: (width: UInt16, height: UInt16)?
         var nextFrame: ContinuousClock.Instant?
         let band = Self.dctFrame(width: 512, height: 288, patterned: true)
         while true {
@@ -554,13 +557,17 @@ private extension LoopbackRFBServer {
                 }
                 if desktop == .streaming {
                     var layout = Self.displays([(7, dimensions[0], dimensions[1])])
-                    layout[3] = 2
-                    // One mixed RFB update, split across two chained CBC records.
-                    if subscribed {
-                        layout.append(Self.dctFrame(width: dimensions[0], height: dimensions[1]).dropFirst(4))
+                    if let subscription {
+                        // A static desktop announces only DisplayInfo2. Renewing
+                        // type 9 changes the bounds but won't replay old pixels.
+                        if word(subscription, at: 4) != dimensions[0] || word(subscription, at: 6) != dimensions[1] {
+                            pendingSeed = (dimensions[0], dimensions[1])
+                        }
                     } else {
+                        layout[3] = 2
                         layout.append(Self.dctTables.dropFirst(4))
                     }
+                    // Split one RFB update across two chained CBC records.
                     try send(stream.frame(layout.dropLast()) + stream.frame(Data(layout.suffix(1))), to: client)
                 }
             case 2 where !media:
@@ -586,16 +593,36 @@ private extension LoopbackRFBServer {
                         autoUpdates += 1
                         traffic.intervals.append(word(message, at: 6))
                     }
-                    if !subscribed, desktop == .pressure || (desktop == .streaming && frameTraffic.pushed == 0) {
+                    if subscription == nil, desktop == .pressure || (desktop == .streaming && frameTraffic.pushed == 0) {
                         nextFrame = .now
                     }
-                    subscribed = true
+                    if subscription == nil, desktop == .physicalResize {
+                        pendingSeed = (192, 128)
+                        try send(stream.frame(Self.physicalResize), to: client)
+                    }
+                    subscription = Data(message.suffix(8))
                 }
             case 3 where !media:
                 guard message.count == 10 else { throw Fault.unexpectedInput }
-                recording.withLock {
-                    encryptedRequests.append(message[1] == 1)
-                    if subscribed { traffic.competingRequests += 1 }
+                recording.withLock { encryptedRequests.append(message[1] == 1) }
+                if let subscription {
+                    guard let (width, height) = pendingSeed, message[1] == 0 else {
+                        recording.withLock { traffic.competingRequests += 1 }
+                        continue
+                    }
+                    // The renewed type 9 must precede the one full-size type 3.
+                    guard message.suffix(8) == subscription, word(message, at: 2) == 0, word(message, at: 4) == 0,
+                          word(message, at: 6) == width, word(message, at: 8) == height else { throw Fault.unexpectedInput }
+                    pendingSeed = nil
+                    recording.withLock { traffic.resizeSeeds.append(.resize(width, height)) }
+                    let base = Self.dctFrame(width: width, height: height)
+                    let refinement = Self.dctRefinement(x: width - 8, y: height - 8)
+                    try send(stream.frame(base) + stream.frame(refinement), to: client)
+                    if desktop == .physicalResize {
+                        // A repeated DesktopSize with unchanged bounds needs no seed.
+                        try send(stream.frame(Self.physicalResize), to: client)
+                    }
+                    continue
                 }
                 updates += 1
                 switch (desktop, updates) {
@@ -610,8 +637,10 @@ private extension LoopbackRFBServer {
                     var pixel = Data([0, 0, 0, 1, 0, x, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0])
                     pixel.append(contentsOf: x == 0 ? [0, 0, 255, 255] : [0, 255, 0, 255])
                     try send(stream.frame(pixel), to: client)
-                case (.dct, 1), (.pressure, 1):
+                case (.dct, 1), (.pressure, 1), (.physicalResize, 1):
                     try send(stream.frame(Self.dctTables), to: client)
+                case (.physicalResize, 2):
+                    try send(stream.frame(Self.dctFrame(width: 160, height: 96)), to: client)
                 case (.pressure, 2):
                     try send(stream.frame(Self.dctFrame(width: 5120, height: 2880)), to: client)
                 case (.streaming, 1):
@@ -635,7 +664,7 @@ private extension LoopbackRFBServer {
                         try sendLoginWindow(key == 0x20, to: client, stream: stream)
                     }
                 }
-            case 5 where desktop == .streaming:
+            case 5 where desktop == .streaming || desktop == .physicalResize:
                 guard message.count == 6 else { throw Fault.unexpectedInput }
                 try sendCursor(word(message, at: 2), word(message, at: 4), to: client, stream: stream)
             default: throw Fault.unexpectedInput
@@ -764,7 +793,20 @@ extension LoopbackRFBServer {
         return message
     }
 
-    /// A real 1011 type-0 run, either solid white or a two-color mask with
+    // DesktopSize (-223) expands the physical 160 × 96 framebuffer.
+    private static let physicalResize = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 192, 0, 128, 255, 255, 255, 33])
+
+    private static func dctRefinement(x: UInt16, y: UInt16) -> Data {
+        var frame = Data([0, 0, 0, 1])
+        withUnsafeBytes(of: x.bigEndian) { frame.append(contentsOf: $0) }
+        withUnsafeBytes(of: y.bigEndian) { frame.append(contentsOf: $0) }
+        // Type 1, command 01, target Y index 1, Rice +64, unchanged chroma.
+        // The first horizontal AC term adds a visible gradient to a gray tile.
+        frame.append(contentsOf: [0, 8, 0, 8, 0, 0, 3, 243, 0, 0, 0, 7, 1, 0, 0, 0x41, 0xff, 0xc0, 0])
+        return frame
+    }
+
+    /// A real 1011 type-0 run, either neutral gray or a two-color mask with
     /// eight explicit rows per tile. The decoder consumes the entire body.
     static func dctFrame(width: UInt16, height: UInt16, patterned: Bool = false) -> Data {
         var frame = Data([0, 0, 0, 1, 0, 0, 0, 0])
@@ -774,7 +816,7 @@ extension LoopbackRFBServer {
         let tiles = ((Int(width) + 7) / 8) * ((Int(height) + 7) / 8)
         precondition(tiles >= 17 && tiles <= 0x20_0000)
         var count = tiles - 17
-        var commands: [UInt8] = [patterned ? 0x3f : 0x0f]
+        var commands: [UInt8] = [patterned ? 0x3f : 0x5f]
         var carry: UInt8 = 0x80
         repeat {
             var byte = UInt8(count & 127)
@@ -789,7 +831,13 @@ extension LoopbackRFBServer {
             var masks = Data(repeating: 0xaa, count: tiles * 9)
             for offset in stride(from: 0, to: masks.count, by: 9) { masks[offset] = 0 }
             body.append(masks)
-        } else { body.append(0) }
+        } else {
+            // Command 5 stores coefficient state for later type-1 refinement.
+            // First tile: reuse neutral chroma, zero Y delta, EOB (010000010).
+            // Each following tile reuses that predictor with a single 1 bit.
+            body.append(contentsOf: [0x41, 0x7f])
+            body.append(Data(repeating: 0xff, count: (tiles - 1) / 8))
+        }
         withUnsafeBytes(of: UInt32(body.count).bigEndian) { frame.append(contentsOf: $0) }
         frame.append(body)
         return frame

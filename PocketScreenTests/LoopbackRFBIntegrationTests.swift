@@ -899,6 +899,74 @@ extension LoopbackRFBIntegrationTests {
         #expect(server.requestedUpdates == Array(repeating: false, count: 10))
     }
 
+    @Test func encryptedRelaySeedsRotatedVirtualDisplayOnceDuringStreaming() async throws {
+        let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.streaming)])
+        let (client, profile) = startupSession(server, standard: true)
+        defer { client.disconnect() }
+        client.updateViewport(CGSize(width: 1210, height: 762), scene: nil)
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady && server.frameTraffic.pushed > 0 }
+        #expect(client.diagnostics?.securityType == 33 && server.clientInits == [0x81])
+        #expect(server.frameTraffic.intervals == [60] && server.frameTraffic.pushed < 32)
+        #expect(client.framebufferSize == CGSize(width: 1208, height: 760))
+        #expect(server.requestedUpdates == [false, false, false])
+
+        // Keep the portrait viewport at the phone's minimum workspace width.
+        client.updateViewport(CGSize(width: 1024, height: 1280), scene: nil)
+        try await verifyResizeSeed(client, server, width: 1024, height: 1280, oldHeight: 760)
+        try await waitUntil { server.frameTraffic.pushed == 32 }
+        #expect(server.frameTraffic.modes == [[1208, 760, 1208, 760], [1024, 1280, 1024, 1280]])
+        #expect(server.requestedUpdates == [false, false, false, false])
+        #expect(server.frameTraffic.competingRequests == 0)
+    }
+
+    @Test func encryptedRelaySeedsPhysicalDesktopSizeOnceDespiteRepeatedGeometry() async throws {
+        let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.physicalResize)])
+        let (client, profile) = startupSession(server, standard: true)
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await verifyResizeSeed(client, server, width: 192, height: 128, oldHeight: 96)
+        #expect(server.frameTraffic.modes.isEmpty)
+        #expect(server.requestedUpdates == [false, false, false])
+    }
+
+    private func verifyResizeSeed(_ client: RootshellSessionClient, _ server: LoopbackRFBServer,
+                                  width: Int, height: Int, oldHeight: Int) async throws {
+        try await waitUntil { !server.frameTraffic.resizeSeeds.isEmpty }
+        try await waitUntil {
+            client.isInputReady && client.framebufferSize == CGSize(width: width, height: height)
+                && client.snapshot?.height == height
+        }
+        // Wait for an encrypted cursor round trip past the base and refinement.
+        let point = CGPoint(x: 88, y: 72)
+        client.pointer(point, mask: 0)
+        try await waitUntil { client.remotePointer == point }
+        let image = try #require(client.snapshot)
+        try #require(image.width == width && image.height == height)
+        let rows = height - oldHeight
+        let strip = try #require(image.cropping(to: CGRect(x: 0, y: oldHeight, width: width, height: rows)))
+        let gray = try #require(CGContext(data: nil, width: width, height: rows, bitsPerComponent: 8,
+                                          bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        let bounds = CGRect(x: 0, y: 0, width: width, height: rows)
+        gray.setFillColor(gray: 0, alpha: 1)
+        gray.fill(bounds)
+        gray.draw(strip, in: bounds)
+        let pixels = try #require(gray.data).assumingMemoryBound(to: UInt8.self)
+        let hasBlackPixels = withExtendedLifetime(gray) {
+            UnsafeBufferPointer(start: pixels, count: gray.bytesPerRow * rows).contains(0)
+        }
+        #expect(!hasBlackPixels)
+        let left = try #require(rgb(image, x: width - 8, y: height - 1)?.first)
+        let right = try #require(rgb(image, x: width - 1, y: height - 1)?.first)
+        #expect(Int(left) - Int(right) > 12)
+        let traffic = server.frameTraffic
+        #expect(traffic.intervals == [60, 60])
+        #expect(traffic.resizeSeeds == [.resize(UInt16(width), UInt16(height))])
+        #expect(traffic.competingRequests == 0)
+        print("DCT resize \(width)x\(height) seeds=\(traffic.resizeSeeds.count) competing=\(traffic.competingRequests) refined=\(left)/\(right)")
+    }
+
     @Test func encryptedRelayFallsBackAndResizesBeforePixels() async throws {
         let server = try LoopbackRFBServer(scripts: [
             .relay(), .relay(.blackholeMedia), .relay(.streaming, ignoreRelease: true), .relay(.streaming),
@@ -966,6 +1034,7 @@ extension LoopbackRFBIntegrationTests {
         client.tapKey(0xff0d)
         try await waitUntil { client.reportsLoginWindow == false }
         try await waitUntil { client.framebufferSize == CGSize(width: 1104, height: 704) }
+        try await waitUntil { server.frameTraffic.resizeSeeds == [.resize(1104, 704)] }
         #expect(client.lockSignal.state == .checkingDesktop)
         #expect(server.frameTraffic.modes.last == [1104, 704, 1104, 704])
         client.confirmVisibleDesktop()

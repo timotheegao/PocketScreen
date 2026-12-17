@@ -1826,8 +1826,8 @@ public actor TransportSession {
             deferredUpdateRequest = false
             do {
                 // Type 2 only installs tables. Seed untouched pixels once,
-                // before subscribing to change-gated type 9. No type 3 may
-                // race the subscription during normal decoding or a resize.
+                // before subscribing to change-gated type 9. Only a later
+                // resize needs another full reference, never steady polling.
                 if requestInitialFullFrame {
                     try await sendOneShotFramebufferUpdateRequest(incremental: false)
                 }
@@ -3268,7 +3268,6 @@ public actor TransportSession {
         if let resize = pendingResize {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
-            if appleAutoUpdateActive { fullFramebufferRequestPending = false }
         }
 
         if let completeAppleDisplayLayout,
@@ -4516,24 +4515,25 @@ public actor TransportSession {
     /// this keeps the existing media session and decoder timeline intact.
     private func acceptFramebufferResize(width: UInt16, height: UInt16) async throws {
         guard width > 0, height > 0 else { return }
-        guard width != fbWidth || height != fbHeight else { return }
-
-        let oldWidth = fbWidth
-        let oldHeight = fbHeight
-        fbWidth = width
-        fbHeight = height
-        log.info("Framebuffer resized \(oldWidth)x\(oldHeight) -> \(width)x\(height)")
-
-        if awaitingAppleDCTBootstrap {
-            resetAppleDCTBootstrapCoverage()
+        let changed = width != fbWidth || height != fbHeight
+        if changed {
+            log.info("Framebuffer resized \(fbWidth)x\(fbHeight) -> \(width)x\(height)")
+            fbWidth = width
+            fbHeight = height
+            if awaitingAppleDCTBootstrap {
+                resetAppleDCTBootstrapCoverage()
+            }
         }
 
-        if appleAutoUpdateActive {
+        if appleAutoUpdateActive, changed || fullFramebufferRequestPending {
+            // Type 9 only reports changes within its new bounds. Seed static
+            // pixels and DCT coefficients once, after renewing those bounds.
             try await sendAppleAutoFrameUpdate()
+            try await sendOneShotFramebufferUpdateRequest(incremental: false)
             log.debug("Updated Apple DCT frame subscription to \(width)x\(height)")
         }
 
-        guard acceptedAppleMediaStream, sentAppleMediaAutoFrameUpdate else { return }
+        guard changed, acceptedAppleMediaStream, sentAppleMediaAutoFrameUpdate else { return }
         let interval = runtimeEnvironment["ROOTSHELL_VNC_AUTOFRAME_INTERVAL_MS"]
             .flatMap { Int32($0) } ?? 16
         try await sendAppleMediaControlPayload(
