@@ -922,7 +922,7 @@ extension LoopbackRFBIntegrationTests {
         #expect(server.frameTraffic.competingRequests == 0)
     }
 
-    @Test func encryptedRelaySeedsPhysicalDesktopSizeOnceDespiteRepeatedGeometry() async throws {
+    @Test func encryptedRelaySeedsPhysicalDisplayInfoOnceDespiteRepeatedGeometry() async throws {
         let server = try LoopbackRFBServer(scripts: [.relay(), .relay(.physicalResize)])
         let (client, profile) = startupSession(server, standard: true)
         defer { client.disconnect() }
@@ -1004,9 +1004,7 @@ extension LoopbackRFBIntegrationTests {
         #expect(server.frameTraffic.modes == [[1208, 760, 1208, 760]])
         #expect(client.framebufferSize == CGSize(width: 1208, height: 760))
         #expect(server.requestedUpdates == [false, false, false])
-        #expect(!client.mediaStatus.udpUnreachable)
-        client.confirmVisibleDesktop()
-        #expect(client.mediaStatus.udpUnreachable)
+        try await waitUntil { client.mediaStatus.udpUnreachable }
         let generation = client.attemptGeneration
         var latency = [Duration]()
         for x in 100...103 {
@@ -1290,4 +1288,151 @@ extension LoopbackRFBIntegrationTests {
 
 @MainActor private final class TestProbePath {
     var current = PathSnapshot(status: .satisfied, wifi: true, revision: 1)
+}
+
+extension LoopbackRFBIntegrationTests {
+    @Test func displayInfo2KeepsTransportAndPhysicalBoundsSeparate() throws {
+        let layout = LoopbackRFBServer.displays([(17, 3024, 1964), (22, 5120, 2880)], scale: 0.5)
+        let screens = appleDisplayInfo2Records(layout.dropFirst(16))
+        try #require(screens.count == 2)
+        #expect(screens[1].scaleFactor == 0.5 && screens[1].originX == 1512 && screens[1].desktopOriginX == 3024)
+        #expect(screens[1].width == 2560 && screens[1].height == 1440)
+        #expect(screens[1].desktopWidth == 5120 && screens[1].desktopHeight == 2880)
+        for invalid in [0.0, -1, 2, .infinity, .nan, .leastNonzeroMagnitude] {
+            var payload = Data(layout.dropFirst(16))
+            withUnsafeBytes(of: invalid.bitPattern.bigEndian) { payload.replaceSubrange(30..<38, with: $0) }
+            #expect(appleDisplayInfo2Records(payload).first?.scaleFactor == 1)
+        }
+    }
+
+    /// Read every BGRA pixel from the actual presentation IOSurface. Each
+    /// group of eight pixels encodes a byte of the scanline/column pattern.
+    @discardableResult
+    private func verifyDCTSurface(_ client: RootshellSessionClient, width: Int, height: Int) throws -> IOSurfaceID {
+        let buffer = try #require(client.displayedBuffer)
+        let surface = try #require(CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue())
+        try #require(IOSurfaceGetWidth(surface) == width && IOSurfaceGetHeight(surface) == height)
+        try #require(CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA)
+        try #require(CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let address = try #require(CVPixelBufferGetBaseAddress(buffer))
+        let pitch = CVPixelBufferGetBytesPerRow(buffer)
+        // Build one full period independently of the tile traversal order.
+        let period: [UInt32] = (0..<(256 * 8)).map { offset in
+            (offset / 8) & (128 >> (offset % 8)) == 0 ? 0xff00_0000 : UInt32.max
+        }
+        var badGroups = 0
+        period.withUnsafeBufferPointer { lookup in
+            for y in 0..<height {
+                let row = address.advanced(by: pitch * y)
+                for column in 0..<(width / 8) {
+                    let index = (85 + y * 13 + column * 37) & 255
+                    if memcmp(row.advanced(by: column * 32), lookup.baseAddress! + index * 8, 32) != 0 {
+                        badGroups += 1
+                    }
+                }
+            }
+        }
+        print("DCT IOSurface \(width)x\(height) pitch=\(pitch) pixels=\(width * height) mismatchedGroups=\(badGroups)")
+        #expect(badGroups == 0)
+        return IOSurfaceGetID(surface)
+    }
+
+    @Test(arguments: [false, true])
+    func encryptedClamshellRetainsCompleteSurface(locked: Bool) async throws {
+        let lid = DispatchSemaphore(value: 0), bottom = DispatchSemaphore(value: 0)
+        var script = LoopbackRFBServer.Script.apple(locked ? .lockedPhysical : .clamshell)
+        script.secondBandGate = bottom
+        if !locked { script.lidGate = lid }
+        let server = try LoopbackRFBServer(scripts: [.apple(), script])
+        var (client, profile) = startupSession(server, standard: true)
+        profile.bandwidthPreference = .full
+        profile.displaySizingMode = locked ? .matchClient : .physical
+        defer { lid.signal(); bottom.signal(); client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady && client.framebufferSize == CGSize(width: 3024, height: 1964) }
+        #expect(server.frameTraffic.selected == [42])
+        #expect(server.frameTraffic.regions == [.resize(3024, 1964)])
+        let prior = try verifyDCTSurface(client, width: 3024, height: 1964)
+        if locked {
+            client.updateViewport(CGSize(width: 1024, height: 720), scene: nil)
+        } else {
+            lid.signal()
+        }
+        // The cursor follows the first encrypted band. Keep the second
+        // withheld across multiple presentation intervals.
+        try await waitUntil { client.remotePointer == CGPoint(x: 137, y: 42) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(try verifyDCTSurface(client, width: 3024, height: 1964) == prior)
+        #expect(client.reportsLoginWindow == locked)
+        #expect(server.frameTraffic.modes.count == (locked ? 1 : 0))
+        #expect(server.frameTraffic.selected == (locked ? [42, 77] : [42]))
+        bottom.signal()
+        try await waitUntil { client.displayedBuffer.map(CVPixelBufferGetWidth) == 5120 }
+        try verifyDCTSurface(client, width: 5120, height: 2880)
+        #expect(client.framebufferSize == CGSize(width: 5120, height: 2880))
+        #expect(client.desktopRegions.first?.size == CGSize(width: 5120, height: 2880))
+        #expect(server.frameTraffic.resizeSeeds == [.resize(5120, 2880)])
+        #expect(server.frameTraffic.intervals == [20, 20] && server.frameTraffic.competingRequests == 0)
+        #expect(server.clientInits == [0x81] && client.allowsSavedPasswordEntry)
+    }
+
+    @Test func encryptedHalfScaleHotplugThenFull() async throws {
+        let lid = DispatchSemaphore(value: 0)
+        var script = LoopbackRFBServer.Script.apple(.scaledEncrypted)
+        script.lidGate = lid
+        let server = try LoopbackRFBServer(scripts: [.apple(), script])
+        var (client, profile) = startupSession(server, standard: true)
+        profile.displaySizingMode = .physical
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        for (width, height, scale) in [(5120, 2880, 0.5), (3024, 1964, 0.5), (3024, 1964, 1.0)] {
+            let w = Int(Double(width) * scale), h = Int(Double(height) * scale)
+            try await waitUntil {
+                client.isInputReady && client.presentation.scale == scale &&
+                    client.framebufferSize == CGSize(width: w, height: h)
+            }
+            #expect(client.desktopRegions == [CGRect(x: 0, y: 0, width: width, height: height)])
+            try verifyDCTSurface(client, width: w, height: h)
+            for (x, y) in [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1), (width / 2, height / 2)] {
+                let point = CGPoint(x: Double(x) * scale, y: Double(y) * scale)
+                client.pointer(point, mask: 1)
+                client.pointer(point, mask: 0)
+                try await waitUntil { client.remotePointer == CGPoint(x: floor(point.x), y: floor(point.y)) }
+                #expect(server.observedInputs.suffix(2) == [.pointer(1, UInt16(x), UInt16(y)), .pointer(0, UInt16(x), UInt16(y))])
+            }
+            if width == 5120 {
+                lid.signal()
+            } else if scale == 0.5 {
+                var full = client.preferences
+                full.bandwidthPreference = .full
+                try #require(client.apply(full))
+                #expect(!client.isInputReady)
+            }
+        }
+        let traffic = server.frameTraffic
+        #expect(traffic.scales == [0.5, 1] && traffic.encryptedPointers == 30)
+        #expect(traffic.regions == [.resize(2560, 1440), .resize(1512, 982), .resize(3024, 1964)])
+        #expect(traffic.intervals == [60, 60, 20] && traffic.competingRequests == 0)
+        #expect(server.clientInits == [0x81])
+    }
+
+    @Test func fullscreenWithoutMenuBarAutomaticallyCachesSilence() async throws {
+        let server = try LoopbackRFBServer(scripts: [.apple(), .apple(.blackholeMedia), .apple(.fullscreen),
+                                                    .apple(), .apple(.fullscreen)])
+        var (client, profile) = startupSession(server, standard: false)
+        profile.displaySizingMode = .physical
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil(budget: .seconds(10)) { client.isInputReady && client.mediaStatus.udpUnreachable }
+        let probe = try #require(server.frameTraffic.answers.first).duration(to: try #require(server.frameTraffic.standardInit))
+        #expect(probe >= .milliseconds(3500))
+        #expect(server.frameTraffic.modes.isEmpty && client.reportsLoginWindow == false)
+        #expect(server.clientInits == [0xc1, 0x81])
+        client.disconnect()
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        #expect(client.mediaStatus.udpUnreachable && server.clientInits == [0xc1, 0x81, 0x81])
+        print("Fullscreen UDP silence to Standard=\(probe) inits=\(server.clientInits)")
+    }
 }

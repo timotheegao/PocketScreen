@@ -151,7 +151,7 @@ func appleDisplayInfo2RemoteSessionState(
 /// The payload includes its two-byte length prefix. Version 5 stores the
 /// display count at byte 20 and places each 56-byte record's UInt32 display ID
 /// at byte 38. Rectangles are `(minY, minX, maxY, maxX)`; the second rectangle
-/// is in framebuffer pixels and is therefore used for rendering and input.
+/// is in transport pixels. Viewer scaling is independent of HiDPI backing.
 func appleDisplayInfo2Records(_ payload: Data) -> [AppleDisplayInfo] {
     guard payload.count >= 40 else { return [] }
     let start = payload.startIndex
@@ -177,6 +177,8 @@ func appleDisplayInfo2Records(_ payload: Data) -> [AppleDisplayInfo] {
         let recordOffset = 22 + index * 56
         let boundsOffset = recordOffset + 28
         guard recordOffset + 39 < payload.count else { return nil }
+        let scale = Double(bitPattern: UInt64(uint32(at: recordOffset + 8)) << 32
+            | UInt64(uint32(at: recordOffset + 12)))
         let id = uint32(at: recordOffset + 16)
         let minY = Int(uint16(at: boundsOffset))
         let minX = Int(uint16(at: boundsOffset + 2))
@@ -190,7 +192,7 @@ func appleDisplayInfo2Records(_ payload: Data) -> [AppleDisplayInfo] {
             originY: Int32(minY),
             width: UInt32(maxX - minX),
             height: UInt32(maxY - minY),
-            flags: flags)
+            flags: flags, scaleFactor: scale)
     }
 }
 
@@ -540,6 +542,8 @@ public actor TransportSession {
         }
         scaleFailure = failure
         scalingTarget = (width, height)
+        appleAutoUpdateActive = false
+        fullFramebufferRequestPending = false
         scaledDesktop = half
         standardBandwidth = profile
         cadence = StandardCadence()
@@ -667,7 +671,9 @@ public actor TransportSession {
     /// selected. Apple encodes only that display afterwards, at its own size
     /// and origin, without sending DesktopSize, so the update that announced
     /// it carries a synthesized resize to the selected display's dimensions.
+    private var selectedStandardDisplayID: UInt32?
     private var pendingSelectedDisplayResize: FramebufferRect?
+    package private(set) var confirmedStandardVirtualDisplay = false
     private var sentAppleMediaAutoFrameUpdate = false
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
     private var acceptedAppleMediaStream = false
@@ -3206,8 +3212,6 @@ public actor TransportSession {
                 // The batched layout event below is additive and is used for
                 // atomic topology replacement/geometry recovery.
                 continuation?.yield(.displayInfo(info))
-                try await sendAppleStandardDisplaySelectionIfNeeded(
-                    display: info)
                 // Feed to state machine (informational, no response)
                 let _ = stateMachine.handle(event: .receivedAppleDisplayInfo(info))
                 pixelData = Data()
@@ -3339,22 +3343,18 @@ public actor TransportSession {
                     emitAppleRemoteSessionState(
                         from: payload,
                         source: "standard RFB 1105")
-                    let displayInfos = appleDisplayInfo2Records(payload)
-                    if payload.count >= 22, let display = displayInfos.first {
+                    var displays = appleDisplayInfo2Records(payload)
+                    if let first = displays.first {
                         scaleEligibleLayout = payload[payload.startIndex + 20] == 0
-                            && payload[payload.startIndex + 21] == 1 && displayInfos.count == 1 && display.originX == 0 && display.originY == 0
-                            && UInt64(display.width) * UInt64(display.height) > 2_500_000
+                            && payload[payload.startIndex + 21] == 1 && displays.count == 1
+                            && first.originX == 0 && first.originY == 0
+                            && UInt64(first.desktopWidth) * UInt64(first.desktopHeight) > 2_500_000
+                        if !(await noteStandardVirtualDisplayLayout(displays)) {
+                            try await syncAppleStandardDisplayLayout(&displays)
+                        }
                     }
-                    completeAppleDisplayLayout = displayInfos
-                    emitAppleDisplayInfoCompatibilityEvents(displayInfos)
-                    if await noteStandardVirtualDisplayLayout(displayInfos) {
-                        // The virtual display replaced every physical one.
-                        sentAppleMediaInitialSetDisplay = true
-                    } else if let firstDisplay = displayInfos.first {
-                        try await sendAppleStandardDisplaySelectionIfNeeded(
-                            display: firstDisplay,
-                            announcedDisplayCount: displayInfos.count)
-                    }
+                    completeAppleDisplayLayout = displays
+                    emitAppleDisplayInfoCompatibilityEvents(displays)
                 }
                 pixelData = payload
 
@@ -3415,6 +3415,9 @@ public actor TransportSession {
             }
         }
 
+        if completeAppleDisplayLayout == nil, !classicAppleDisplayLayout.isEmpty {
+            try await syncAppleStandardDisplayLayout(&classicAppleDisplayLayout, classic: true)
+        }
         if let selectedDisplayResize = pendingSelectedDisplayResize {
             pendingSelectedDisplayResize = nil
             // A real DesktopSize in the same update is authoritative.
@@ -3426,7 +3429,8 @@ public actor TransportSession {
 
         if let resize = pendingResize {
             usesDeferredAppleDisplayLayout = false
-            try await acceptFramebufferResize(width: resize.width, height: resize.height)
+            try await acceptFramebufferResize(width: resize.width, height: resize.height,
+                                              viewerScale: completeAppleDisplayLayout?.first?.scaleFactor)
         }
 
         if let completeAppleDisplayLayout,
@@ -4462,49 +4466,60 @@ public actor TransportSession {
             displayID: displayID))
     }
 
-    private func sendAppleStandardDisplaySelectionIfNeeded(
-        display: AppleDisplayInfo,
-        announcedDisplayCount: Int? = nil
+    /// DisplayInfo2 replaces DesktopSize on Apple servers. Resolve each
+    /// complete snapshot before the enclosed pixels reach the DCT decoder.
+    private func syncAppleStandardDisplayLayout(
+        _ displays: inout [AppleDisplayInfo], classic: Bool = false
     ) async throws {
-        let displayID = display.displayIndex
-        guard !requestAppleMediaStream,
-              requestedDisplayCount == 1,
-              !sentAppleMediaInitialSetDisplay else { return }
-        sentAppleMediaInitialSetDisplay = true
-        if announcedDisplayCount == 1 {
-            // Screens leaves activeDisplay unset when the server announces a
-            // sole display. Forcing SetDisplay here resets AppleVNCServer's
-            // caches while it is satisfying the initial full-frame request,
-            // which can leave it returning DisplayInfo2 indefinitely.
-            log.info("Using Apple server default for sole announced display ID \(displayID)")
-            return
+        guard !requestAppleMediaStream, let first = displays.first else { return }
+        let width, height: Int64
+        if requestedDisplayCount == 1 {
+            if let index = displays.firstIndex(where: { $0.displayIndex == selectedStandardDisplayID }) {
+                // The presentation layer crops to the first selected region.
+                if index != 0 { displays.insert(displays.remove(at: index), at: 0) }
+            } else {
+                selectedStandardDisplayID = nil
+                // Selecting the sole DisplayInfo2 monitor resets the server's
+                // caches during bootstrap. Classic records lack that guarantee.
+                if classic || displays.count > 1 {
+                    resetAppleDCTBootstrapCoverage()
+                    try await sendClientPayload(appleSetDisplayMessage(
+                        isGlobal: false, displayID: first.displayIndex))
+                    selectedStandardDisplayID = first.displayIndex
+                }
+            }
+            width = Int64(displays[0].width)
+            height = Int64(displays[0].height)
+        } else {
+            (width, height) = Self.displayUnionSize(displays)
         }
-        resetAppleDCTBootstrapCoverage()
-        // A non-global SetDisplay requires the server's real display ID. Zero
-        // is not a portable synonym for the main monitor; the server validates
-        // this UInt32 against its active display list.
-        try await sendClientPayload(appleSetDisplayMessage(
-            isGlobal: false,
-            displayID: displayID))
-        log.info("Selected Apple display ID \(displayID)")
+        guard let w = UInt16(exactly: width), let h = UInt16(exactly: height),
+              w > 0, h > 0 else { return }
+        queueStandardResize(width: w, height: h)
+    }
 
-        // The server now encodes only this display, at its own size. Without
-        // adopting that size the framebuffer keeps the combined ServerInit
-        // desktop, and initial-frame coverage can never complete. A zero-sized
-        // ServerInit builds its geometry from the display layout instead.
-        guard !usesDeferredAppleDisplayLayout,
-              display.width > 0, display.height > 0,
-              display.width <= UInt32(UInt16.max),
-              display.height <= UInt32(UInt16.max) else { return }
-        let width = UInt16(display.width)
-        let height = UInt16(display.height)
-        guard width != fbWidth || height != fbHeight else { return }
+    private static func displayUnionSize(_ displays: [AppleDisplayInfo]) -> (width: Int64, height: Int64) {
+        guard let first = displays.first else { return (0, 0) }
+        var minX = Int64(first.originX)
+        var minY = Int64(first.originY)
+        var maxX = minX + Int64(first.width)
+        var maxY = minY + Int64(first.height)
+        for display in displays.dropFirst() {
+            let x = Int64(display.originX)
+            let y = Int64(display.originY)
+            minX = min(minX, x)
+            minY = min(minY, y)
+            maxX = max(maxX, x + Int64(display.width))
+            maxY = max(maxY, y + Int64(display.height))
+        }
+        return (maxX - minX, maxY - minY)
+    }
+
+    private func queueStandardResize(width: UInt16, height: UInt16) {
+        guard width != fbWidth || height != fbHeight || scalingTarget != nil else { return }
         pendingSelectedDisplayResize = FramebufferRect(
-            x: 0, y: 0, width: width, height: height,
-            encoding: .desktopSize)
-        log.info(
-            "Adopting selected display geometry \(width)x\(height) "
-                + "in place of \(fbWidth)x\(fbHeight)")
+            x: 0, y: 0, width: width, height: height, encoding: .desktopSize)
+        fullFramebufferRequestPending = scalingTarget == nil
     }
 
     private func resetAppleDCTBootstrapCoverage() {
@@ -4690,7 +4705,7 @@ public actor TransportSession {
     /// An active Apple media subscription carries explicit capture bounds, so
     /// resend that same understood control message with the new dimensions;
     /// this keeps the existing media session and decoder timeline intact.
-    private func acceptFramebufferResize(width: UInt16, height: UInt16) async throws {
+    private func acceptFramebufferResize(width: UInt16, height: UInt16, viewerScale: Double? = nil) async throws {
         guard width > 0, height > 0 else { return }
         let changed = width != fbWidth || height != fbHeight
         if changed {
@@ -4703,17 +4718,26 @@ public actor TransportSession {
         }
 
         if let target = scalingTarget {
-            guard target.width == width && target.height == height else {
+            let matches = target.width == width && target.height == height
+            // A different physical display can come online before the half-
+            // scale reply. Its explicit scale confirms Type 8, but the old
+            // reference request cannot cover this replacement geometry.
+            let replaced = !matches && scaledDesktop && viewerScale == 0.5
+            guard matches || replaced,
+                  viewerScale == nil || viewerScale == (scaledDesktop ? 0.5 : 1) else {
                 scaleFailure?()
                 return
             }
             scalingTarget = nil
             appleAutoUpdateActive = true
             try await sendAppleAutoFrameUpdate()
+            if replaced { try await sendOneShotFramebufferUpdateRequest(incremental: false) }
             startAppleAutoUpdateRefreshTask()
             return
         }
-        if scaledDesktop && changed {
+        if let viewerScale {
+            scaledDesktop = viewerScale == 0.5
+        } else if scaledDesktop && changed {
             scaleFailure?()
             return
         }
@@ -4765,21 +4789,7 @@ public actor TransportSession {
         let valid = deferredAppleDisplayLayoutByID.values.filter {
             $0.width > 0 && $0.height > 0
         }
-        guard let first = valid.first else { return }
-        var minX = Int64(first.originX)
-        var minY = Int64(first.originY)
-        var maxX = minX + Int64(first.width)
-        var maxY = minY + Int64(first.height)
-        for display in valid.dropFirst() {
-            let x = Int64(display.originX)
-            let y = Int64(display.originY)
-            minX = min(minX, x)
-            minY = min(minY, y)
-            maxX = max(maxX, x + Int64(display.width))
-            maxY = max(maxY, y + Int64(display.height))
-        }
-        let width = maxX - minX
-        let height = maxY - minY
+        let (width, height) = Self.displayUnionSize(valid)
         guard width > 0, height > 0,
               width <= Int64(UInt16.max), height <= Int64(UInt16.max) else { return }
 
@@ -5057,6 +5067,7 @@ public actor TransportSession {
     }
 
     private func beginStandardVirtualDisplayChange(_ requested: PendingRemoteDisplaySize) {
+        confirmedStandardVirtualDisplay = false
         awaitedStandardVirtualDisplay = requested
         standardVirtualDisplayTimeoutTask?.cancel()
         standardVirtualDisplayTimeoutTask = nil
@@ -5125,21 +5136,20 @@ public actor TransportSession {
             $0.width == UInt32(requested.pixelWidth)
                 && $0.height == UInt32(requested.pixelHeight)
         }
-        guard let display = matching ?? (displays.count == 1 ? displays.first : nil),
-              display.width > 0, display.height > 0,
-              display.width <= UInt32(UInt16.max),
-              display.height <= UInt32(UInt16.max) else { return true }
-        let width = UInt16(display.width)
-        let height = UInt16(display.height)
-        if width != fbWidth || height != fbHeight {
-            pendingSelectedDisplayResize = FramebufferRect(
-                x: 0, y: 0, width: width, height: height,
-                encoding: .desktopSize)
-            fullFramebufferRequestPending = true
-            log.info(
-                "Adopting virtual display geometry \(width)x\(height) "
-                    + "in place of \(fbWidth)x\(fbHeight)")
+        let locked = lastAppleRemoteSessionState?.requiresLogin == true
+        confirmedStandardVirtualDisplay = matching != nil && !locked
+        if matching == nil, displays.count > 1 || locked {
+            if locked {
+                lastSentRemoteDisplaySize = nil
+                await finishStandardVirtualDisplayChange(timedOut: false)
+            }
+            return false
         }
+        guard let display = matching ?? displays.first,
+              let width = UInt16(exactly: display.width),
+              let height = UInt16(exactly: display.height) else { return false }
+        selectedStandardDisplayID = nil
+        queueStandardResize(width: width, height: height)
         if matching != nil, awaitedStandardVirtualDisplay == requested {
             await finishStandardVirtualDisplayChange(timedOut: false)
         }

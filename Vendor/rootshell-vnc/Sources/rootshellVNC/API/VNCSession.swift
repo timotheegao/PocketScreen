@@ -74,6 +74,7 @@ private enum AppleLoginVisionFrame: @unchecked Sendable {
 
 private struct AppleLoginVisionOutcome: Sendable {
     let analysis: AppleLoginTextAnalysis?
+    var nonBlankStandardFrame = false
     let errorDescription: String?
     let elapsedMilliseconds: UInt64
 }
@@ -199,9 +200,8 @@ enum StandardFramebufferPresentationPolicy {
 
 /// Prevents a newly allocated framebuffer from being presented after only a
 /// regional DCT bootstrap update. The decoder still applies every rectangle in
-/// wire order; this gate affects only the first snapshot. Once initial type-0
-/// or portable-pixel coverage spans the framebuffer, normal progressive
-/// presentation remains enabled for the lifetime of the connection.
+/// wire order. Each changed geometry needs a new complete base before
+/// progressive presentation resumes.
 struct StandardInitialFramePresentationTracker {
     private(set) var uncoveredRegions: [CGRect] = []
     private var detectedDCTBootstrap = false
@@ -231,15 +231,21 @@ struct StandardInitialFramePresentationTracker {
         framebufferHeight: Int,
         displayRegions: [CGRect] = []
     ) -> Bool {
-        guard !completedInitialFrame else { return true }
-
-        let resized = rects.compactMap { rect, _ -> CGSize? in
+        let resized = rects.reversed().lazy.compactMap { rect, _ -> CGSize? in
             guard (rect.encoding == .desktopSize
                     || rect.encoding == .extendedDesktopSize),
                   rect.isSuccessfulDesktopResize,
                   rect.width > 0, rect.height > 0 else { return nil }
             return CGSize(width: Int(rect.width), height: Int(rect.height))
-        }.last
+        }.first
+        if detectedDCTBootstrap, let resized, resized != trackedSize {
+            completedInitialFrame = false
+            // A portable overlay cannot establish a new DCT reference.
+            requiresDCTBase = true
+            trackedSize = resized
+            uncoveredRegions = [CGRect(origin: .zero, size: resized)]
+        }
+        guard !completedInitialFrame else { return true }
         let size = resized ?? CGSize(
             width: framebufferWidth,
             height: framebufferHeight)
@@ -288,7 +294,7 @@ struct StandardInitialFramePresentationTracker {
         }
 
         if uncoveredRegions.isEmpty
-            || (!requiresDCTBase && coversAnnouncedDisplays(displayRegions)) {
+            || coversAnnouncedDisplays(displayRegions) {
             completedInitialFrame = true
         }
         return completedInitialFrame
@@ -298,7 +304,7 @@ struct StandardInitialFramePresentationTracker {
     /// display is only partly covered. A partly covered display is a regional
     /// bootstrap still in flight; an untouched one fills in progressively.
     private func coversAnnouncedDisplays(_ displayRegions: [CGRect]) -> Bool {
-        guard let first = displayRegions.first else { return false }
+        guard displayRegions.count > 1, let first = displayRegions.first else { return false }
         let layout = displayRegions.dropFirst().reduce(first) { $0.union($1) }
         // Only a framebuffer holding the whole layout shares its coordinates;
         // a single selected display has been resized to that display alone.
@@ -314,7 +320,7 @@ struct StandardInitialFramePresentationTracker {
             }
             if uncoveredArea == 0 {
                 coveredDisplay = true
-            } else if uncoveredArea < display.width * display.height {
+            } else if requiresDCTBase || uncoveredArea < display.width * display.height {
                 return false
             }
         }
@@ -878,7 +884,7 @@ public final class VNCSession {
     /// Server display rectangles, normalized into framebuffer coordinates and
     /// ordered as announced by the server (primary first). Standard mode uses
     /// these to present only the displays selected by the user.
-    private(set) var remoteDisplayRegions: [CGRect] = []
+    public private(set) var remoteDisplayRegions: [CGRect] = []
     /// Leading announced displays to present. The combined mode spans every
     /// display the server announces, not a fixed pair.
     private var presentedDisplayCount: Int {
@@ -908,6 +914,7 @@ public final class VNCSession {
     public private(set) var changingStandardScale = false
     @ObservationIgnored public var willChangeStandardScale: (() -> Void)?
     @ObservationIgnored private var scaleAttempt: Task<Void, Never>?
+    @ObservationIgnored private var scaleTimeout: Task<Void, Never>?
     private var pendingScale: StandardGeometry?
     private var confirmedScaleGeneration: UInt64?
     private var scaleSequence: UInt64 = 0
@@ -922,7 +929,7 @@ public final class VNCSession {
               configuration.displayMode == .oneDisplay,
               configuration.displaySizingMode == .remoteDisplay || locked || standardGeometry?.scale == 0.5,
               remoteDisplayRegions.count == 1, let screen = remoteDisplayRegions.first,
-              screen.origin == .zero, screen.width * screen.height > 2_500_000,
+              screen.origin == .zero, !constrained || screen.width * screen.height > 2_500_000,
               (standardGeometry?.scale == 0.5) != constrained,
               !constrained || (Int(screen.width) == framebufferWidth && Int(screen.height) == framebufferHeight),
               Int(screen.width).isMultiple(of: 2), Int(screen.height).isMultiple(of: 2) else { return false }
@@ -930,8 +937,11 @@ public final class VNCSession {
         return true
     }
 
-    private func beginScaling(_ transport: TransportSession, desktop: CGSize, half: Bool) {
+    private func beginScaling(_ transport: TransportSession, desktop: CGSize, half: Bool,
+                              alreadyAnnounced: Bool = false) {
         scaleAttempt?.cancel()
+        scaleAttempt = nil
+        scaleTimeout?.cancel()
         willChangeStandardScale?()
         scaleSequence &+= 1
         let scale: CGFloat = half ? 0.5 : 1
@@ -943,6 +953,15 @@ public final class VNCSession {
         confirmedScaleGeneration = nil
         changingStandardScale = true
         remoteCursorPosition = nil
+        scaleTimeout = Task { [weak self, weak transport] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            guard let self, let transport, self.transportSession === transport,
+                  self.pendingScale == geometry else { return }
+            self.recoverScale(transport, geometry)
+        }
+        // A 1105 hotplug at the current scale already renewed the transport
+        // bounds and seeded a reference. Only the presentation fence remains.
+        guard !alreadyAnnounced else { return }
         scaleAttempt = Task { [weak self, weak transport] in
             guard let self, let transport else { return }
             await self.flushPendingInput()
@@ -965,7 +984,7 @@ public final class VNCSession {
                         self.recoverScale(transport, geometry)
                     }
                 }
-                try await Task.sleep(for: .seconds(8))
+                return
             } catch is CancellationError { return }
             catch {}
             guard self.transportSession === transport, self.pendingScale == geometry else { return }
@@ -975,9 +994,10 @@ public final class VNCSession {
 
     private func recoverScale(_ transport: TransportSession, _ geometry: StandardGeometry) {
         scalingDisabled = true
-        if geometry.scale == 0.5 {
-            beginScaling(transport, desktop: CGSize(width: geometry.desktopWidth, height: geometry.desktopHeight),
-                         half: false)
+        if geometry.scale == 0.5, remoteDisplayRegions.count == 1,
+           let screen = remoteDisplayRegions.first, screen.origin == .zero,
+           screen.width <= CGFloat(UInt16.max), screen.height <= CGFloat(UInt16.max) {
+            beginScaling(transport, desktop: screen.size, half: false)
         } else {
             // A new encrypted Standard transport has native dimensions by default.
             _ = reconnect(with: configuration)
@@ -987,6 +1007,8 @@ public final class VNCSession {
     private func resetScale() {
         scaleAttempt?.cancel()
         scaleAttempt = nil
+        scaleTimeout?.cancel()
+        scaleTimeout = nil
         pendingScale = nil
         changingStandardScale = false
         standardGeometry = nil
@@ -1169,6 +1191,12 @@ public final class VNCSession {
     /// A visual lock can persist even when the server reports no LoginWindow.
     @ObservationIgnored
     public private(set) var appleLoginVisionDetected = false
+
+    /// An attempt count alone also includes failures and server lock prompts.
+    public private(set) var completedUnlockedStandardScan = false
+
+    public private(set) var confirmedStandardVirtualDisplay = false
+
     @ObservationIgnored
     private var appleLoginVisionPromptOffered = false
     @ObservationIgnored
@@ -2504,14 +2532,29 @@ public final class VNCSession {
         case .appleDisplayLayout(let displays):
             noteAppleServerProtocolObserved()
             await updateRemoteDisplayRegions(displays)
-            if transportSession === transport, configuration.videoQualityMode == .standard {
-                if let current = pendingScale ?? standardGeometry, current.scale == 0.5,
-                   displays.count != 1 || displays.first?.originX != 0 || displays.first?.originY != 0 {
+            guard transportSession === transport, configuration.videoQualityMode == .standard,
+                  let first = displays.first else { return }
+            if let current = pendingScale ?? standardGeometry, current.scale == 0.5 {
+                guard displays.count == 1, first.originX == 0, first.originY == 0 else {
                     scalingDisabled = true
                     _ = reconnect(with: configuration)
-                } else if configuration.highPerformanceBandwidth == .constrained {
-                    updateStandardScale(constrained: true, locked: reportsLoginWindow == true || loginPasswordPromptPending)
+                    return
                 }
+                let replaced = current.desktopWidth != first.desktopWidth || current.desktopHeight != first.desktopHeight
+                if (replaced && first.scaleFactor == 0.5) || (pendingScale == nil && first.scaleFactor == 1) {
+                    beginScaling(transport, desktop: CGSize(width: Int(first.desktopWidth), height: Int(first.desktopHeight)),
+                                 half: first.scaleFactor == 0.5, alreadyAnnounced: true)
+                }
+            } else if configuration.highPerformanceBandwidth == .constrained {
+                updateStandardScale(constrained: true, locked: reportsLoginWindow == true || loginPasswordPromptPending)
+            }
+            // This event precedes its framebuffer credit. Finish the Type 8
+            // write before returning that credit can activate Type 2 tables
+            // and send a full-size Type 3 + Type 9. Never await the reply here.
+            await scaleAttempt?.value
+            let confirmed = await transport.confirmedStandardVirtualDisplay
+            if transportSession === transport, confirmed != confirmedStandardVirtualDisplay {
+                confirmedStandardVirtualDisplay = confirmed
             }
 
         case .appleRemoteSessionState(let state):
@@ -2716,10 +2759,10 @@ public final class VNCSession {
         remoteDisplayRegions = displays.compactMap { display in
             guard display.width > 0, display.height > 0 else { return nil }
             let region = CGRect(
-                x: Int(display.originX),
-                y: Int(display.originY),
-                width: Int(display.width),
-                height: Int(display.height))
+                x: Int(display.desktopOriginX),
+                y: Int(display.desktopOriginY),
+                width: Int(display.desktopWidth),
+                height: Int(display.desktopHeight))
             remoteDisplayRegionByID[display.displayIndex] = region
             return region
         }
@@ -3401,9 +3444,11 @@ public final class VNCSession {
         appleLoginVisionStabilityTask = nil
         appleLoginVisionLatestFrame = nil
         appleLoginVisionAttemptCount = 0
+        completedUnlockedStandardScan = false
         appleLoginVisionLastAttemptNanos = 0
         appleLoginVisionGeneration &+= 1
         appleLoginVisionDetected = false
+        confirmedStandardVirtualDisplay = false
         appleLoginVisionPromptOffered = false
         appleLoginVisionHighPerformanceGeneration = nil
         appleServerProtocolObserved = false
@@ -3640,6 +3685,7 @@ public final class VNCSession {
         appleLoginVisionStabilityTask = nil
         appleLoginVisionLatestFrame = nil
         appleLoginVisionAttemptCount = 0
+        completedUnlockedStandardScan = false
         appleLoginVisionLastAttemptNanos = 0
         appleLoginVisionGeneration &+= 1
         logger.debug("Restarting Apple login Vision after \(reason)")
@@ -3664,6 +3710,7 @@ public final class VNCSession {
             return
         }
 
+        completedUnlockedStandardScan = false
         appleLoginVisionAttemptCount += 1
         appleLoginVisionRetryTask?.cancel()
         appleLoginVisionRetryTask = nil
@@ -3675,6 +3722,7 @@ public final class VNCSession {
             "Apple login Vision attempt \(attempt)/"
                 + "\(Self.appleLoginVisionMaximumAttempts) source=\(source)")
 
+        let standard = configuration.videoQualityMode == .standard
         appleLoginVisionTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .utility) {
                 let started = DispatchTime.now().uptimeNanoseconds
@@ -3692,8 +3740,15 @@ public final class VNCSession {
                                 pixelBuffer: pixelBuffer)
                         }
                     }
+                    let nonBlank: Bool
+                    if standard, !analysis.isLoginScreen, case .pixelBuffer(let buffer) = frame {
+                        nonBlank = AppleLoginScreenDetector.hasVisiblePixels(buffer)
+                    } else {
+                        nonBlank = false
+                    }
                     return AppleLoginVisionOutcome(
                         analysis: analysis,
+                        nonBlankStandardFrame: nonBlank,
                         errorDescription: nil,
                         elapsedMilliseconds:
                             (DispatchTime.now().uptimeNanoseconds &- started)
@@ -3734,6 +3789,7 @@ public final class VNCSession {
                     + "evidence=\(analysis.evidence) "
                     + "elapsed=\(outcome.elapsedMilliseconds)ms")
 
+            self.completedUnlockedStandardScan = outcome.nonBlankStandardFrame
             if analysis.isLoginScreen {
                 self.appleLoginVisionDetected = true
                 self.appleLoginVisionPromptOffered = true
@@ -4399,6 +4455,8 @@ public final class VNCSession {
             }
             scaleAttempt?.cancel()
             scaleAttempt = nil
+            scaleTimeout?.cancel()
+            scaleTimeout = nil
             standardGeometry = target
             pendingScale = nil
             remoteCursorPosition = nil

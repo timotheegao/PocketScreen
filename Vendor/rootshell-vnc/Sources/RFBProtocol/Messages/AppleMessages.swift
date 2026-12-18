@@ -53,6 +53,13 @@ public struct AppleDisplayInfo: Sendable, Equatable {
     public let width: UInt32
     /// Height of the display in pixels.
     public let height: UInt32
+    /// DisplayInfo2 supplies scaled transport pixels. Desktop input and
+    /// display sizing use the physical coordinates before server scaling.
+    public let scaleFactor: Double
+    public var desktopWidth: UInt32 { UInt32((Double(width) / scaleFactor).rounded()) }
+    public var desktopHeight: UInt32 { UInt32((Double(height) / scaleFactor).rounded()) }
+    public var desktopOriginX: Int32 { Int32((Double(originX) / scaleFactor).rounded()) }
+    public var desktopOriginY: Int32 { Int32((Double(originY) / scaleFactor).rounded()) }
     /// Bitfield flags (e.g., primary display, retina, etc.).
     public let flags: UInt32
 
@@ -62,7 +69,8 @@ public struct AppleDisplayInfo: Sendable, Equatable {
         originY: Int32,
         width: UInt32,
         height: UInt32,
-        flags: UInt32
+        flags: UInt32,
+        scaleFactor: Double = 1
     ) {
         self.displayIndex = displayIndex
         self.originX = originX
@@ -70,10 +78,16 @@ public struct AppleDisplayInfo: Sendable, Equatable {
         self.width = width
         self.height = height
         self.flags = flags
+        // Reject NaN, infinity and tiny divisors that cannot describe a
+        // desktop addressable by the protocol's 16-bit pointer coordinates.
+        let extent = max(abs(Int64(originX)) + Int64(width), abs(Int64(originY)) + Int64(height))
+        self.scaleFactor = scaleFactor > 0 && scaleFactor <= 1
+            && (Double(extent) / scaleFactor).rounded() <= Double(UInt16.max) ? scaleFactor : 1
     }
 
     /// Parse from a `MessageReader`. Reads 24 bytes.
     public init(reader: inout MessageReader) throws {
+        self.scaleFactor = 1
         self.displayIndex = try reader.readUInt32()
         self.originX = try reader.readInt32()
         self.originY = try reader.readInt32()

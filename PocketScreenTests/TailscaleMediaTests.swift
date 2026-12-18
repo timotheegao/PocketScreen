@@ -496,3 +496,90 @@ extension TailscaleMediaTests {
         await channel.close()
     }
 }
+
+extension TailscaleMediaTests {
+    @Test(arguments: [false, true])
+    func staticVideoKeepsAuthenticatedFeedback(ipv6: Bool) async throws {
+        let fixture = try MediaFixture([.apple(.symmetricMedia)])
+        let session = TransportSession(
+            host: IPv4Address.loopback.debugDescription, port: fixture.server.port, password: "fixture", username: "fixture",
+            preferredEncodings: [.appleH264, .mediaStreamOffer, .raw], appleMediaBandwidthProfile: .constrained,
+            usesTailscaleRoute: true, securityPolicy: .macAuthentication)
+        defer { Task { await session.disconnect() } }
+        try await PosixUDPChannel.$mediaPeerForTesting.withValue(fixture.host) {
+            try await session.connect()
+        }
+        try await wait { fixture.server.didReceiveMediaAnswer }
+        let source = ipv6 ? try TestSocket(host: "::1") : fixture.forwarder
+        let videoKey = try #require(fixture.server.frameTraffic.mediaKeys[5901]?.outbound)
+        let video = try AppleSRTCPContext(mediaKey: videoKey)
+        try source.send(fixture.protectedRTP(5901, sequence: 1), to: 5901)
+        try await wait { source.drain().contains { (try? video.unprotect($0))?[1] == 204 } }
+        try await Task.sleep(for: .milliseconds(3600))
+        _ = source.drain()
+        await session.requestVideoKeyframe()
+        var replies: [Data] = []
+        try await wait {
+            replies += source.drain().compactMap { try? video.unprotect($0) }
+            return replies.contains { $0.count == 32 && $0[1] == 204 && $0[8..<12] == Data("RCTL".utf8) }
+                && replies.contains { $0.count == 20 && $0[0] == 0x84 && $0[1] == 206 }
+        }
+        #expect(source.lastSource == 5901)
+        #expect(await session.statisticsSnapshot().mediaUDP.srtpAccepted == 1)
+        await session.disconnect()
+    }
+
+    @Test func failedFeedbackRouteRetriesOnceAndForgetsCandidate() async throws {
+        let fixture = try MediaFixture([])
+        let peer = try #require(fixture.peers[5901])
+        let channel = PosixUDPChannel(localPort: 0, remoteHost: fixture.host, remotePort: 5901,
+                                      remoteAddressFamily: .ipv4, allowLoopbackForwarding: true, enableReusePort: true)
+        channel.beginMedia(1, start: DispatchTime.now().uptimeNanoseconds)
+        try await channel.start()
+        defer { Task { await channel.close() } }
+        let port = try #require(await channel.localPort)
+        try fixture.forwarder.send(Self.keepalive, to: port)
+        try await wait { channel.ingressCounts.loopback == 1 }
+        let packet = try await channel.receiveDatagram()
+        let origin = try #require(packet.origin)
+        // Use the IPv6 companion's loopback source with the IPv4 descriptor
+        // at the authentication boundary. This forces a real sendto failure
+        // without closing either descriptor or disturbing the peer route.
+        let ipv6 = try TestSocket(host: "::1")
+        try ipv6.send(Self.keepalive, to: port)
+        try await wait { channel.ingressCounts.loopback == 2 }
+        let companion = try await channel.receiveDatagram()
+        let invalid = try #require(companion.origin?.address)
+        try peer.openReturnPath(host: fixture.host, port: port)
+        let bad = UDPOrigin(address: invalid, fd: origin.fd, generation: origin.generation,
+                            timestamp: origin.timestamp, kind: origin.kind)
+        try #require(channel.authenticated(bad, ssrc: 7, index: 1, stream: 1, rtp: true))
+        for i: UInt8 in [1, 2] {
+            try await channel.sendFeedback(Data([i, i]), stream: 1, generation: 1)
+            #expect(channel.mediaSlot.sendErrors == 1)
+            try await wait { peer.drain() == [Data([i, i])] }
+        }
+        await channel.close()
+    }
+
+    @Test func overlappingCompanionsRebindWithoutWaiting() async throws {
+        let fixture = try MediaFixture([])
+        let v6 = try #require(IPv6Address(Data([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) + Data(repeating: 1, count: 10)))
+        for ipv6 in [false, true] {
+            var previous: PosixUDPChannel?
+            var port: UInt16 = 0
+            for _ in 0..<32 {
+                let next = PosixUDPChannel(localPort: port, remoteHost: ipv6 ? v6.debugDescription : fixture.host,
+                                           remotePort: 5901, remoteAddressFamily: ipv6 ? .ipv6 : .ipv4,
+                                           allowLoopbackForwarding: true, enableReusePort: true)
+                try await next.start()
+                port = try #require(await next.localPort)
+                #expect(next.mediaSlot.companionBound)
+                // Even a still-live predecessor must not prevent replacement.
+                await previous?.close()
+                previous = next
+            }
+            await previous?.close()
+        }
+    }
+}

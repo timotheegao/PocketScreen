@@ -26,6 +26,23 @@ struct AppleLoginTextAnalysis: Equatable, Sendable {
 /// detector therefore examines complete frames and requires corroborated
 /// password/login evidence in the part of the screen where macOS places it.
 enum AppleLoginScreenDetector {
+    /// Check the same completed Standard frame used for Vision. Ignore
+    /// opaque alpha and row padding, both of which can be nonzero on black.
+    static func hasVisiblePixels(_ buffer: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        for y in stride(from: 0, to: height, by: max(1, height / 64)) {
+            let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt32.self)
+            for x in stride(from: 0, to: width, by: max(1, width / 64)) where row[x] & 0x00ff_ffff != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     static func recognize(cgImage: CGImage) throws -> AppleLoginTextAnalysis {
         try recognize(input: CIImage(cgImage: cgImage))
     }

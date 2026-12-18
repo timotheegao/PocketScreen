@@ -119,7 +119,10 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
     }
     #if DEBUG
-    // Small synthetic pixel assertions only. Production reads retained surfaces.
+    var displayedBuffer: CVPixelBuffer? {
+        session?.standardFramebufferRenderer.latestPresentedSurface?.makeRetainedPixelBufferForReading()
+    }
+    var desktopRegions: [CGRect] { session?.remoteDisplayRegions ?? [] }
     var snapshot: CGImage? { session?.currentImage }
     #endif
 
@@ -315,6 +318,8 @@ final class RootshellSessionClient: RemoteSessionClient {
             _ = active.remoteAudioPhase
             _ = active.changingStandardScale
             _ = active.standardGeometry
+            _ = active.completedUnlockedStandardScan
+            _ = active.confirmedStandardVirtualDisplay
             _ = active.clipboardContentSupport
             _ = active.supportsRemoteClipboardRequest
             _ = active.supportsRemoteSharedClipboardControl
@@ -633,6 +638,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         let reportedLock: Bool?
         let picture: VNCSession.PicturePath
         let prompted: Bool
+        let hasDesktopEvidence: Bool
     }
 
     func setCanvasActive(_ active: Bool) {
@@ -711,7 +717,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         guard let picture = active.transportPicture else { return }
         guard force || pendingSilence != nil || lockIndicated || recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
         let check = DisplayCheck(target: target, reportedLock: active.reportsLoginWindow, picture: picture,
-                                 prompted: active.loginPasswordPromptPending)
+                                 prompted: active.loginPasswordPromptPending,
+                                 hasDesktopEvidence: active.completedUnlockedStandardScan || active.confirmedStandardVirtualDisplay)
         guard force || check != lastCheck else { return }
         lastCheck = check
         displayCheck?.cancel()
@@ -724,6 +731,14 @@ final class RootshellSessionClient: RemoteSessionClient {
                 catch { return }
                 guard let self, let active, self.session === active, self.attemptGeneration == generation,
                       self.isInputReady, active.reportsLoginWindow != true else { return }
+                // Command 29 confirmation and a successful nonblank scan
+                // qualify UDP silence only. Neither ends a lock episode.
+                if self.pendingSilence != nil,
+                   active.confirmedStandardVirtualDisplay || active.completedUnlockedStandardScan,
+                   self.promoteSilence(active) {
+                    self.reconcileAudio()
+                    return
+                }
                 let repeatWhileLocked = self.lockIndicated
                 if !self.inspectingUnlock, let pixels = DisconnectBackdrop(session: active, presentation: self.presentation) {
                     let prior = previous
@@ -753,17 +768,22 @@ final class RootshellSessionClient: RemoteSessionClient {
         applyDesktopConfirmation(session)
     }
 
+    private func promoteSilence(_ active: VNCSession) -> Bool {
+        guard let candidate = pendingSilence, session === active, isInputReady,
+              allowsSavedPasswordEntry, active.reportsLoginWindow == false,
+              !lockIndicated, !lockSignal.isLocked, !active.loginPasswordPromptPending,
+              !active.appleLoginVisionDetected, active.configuration.videoQualityMode == .standard,
+              active.transportPicture == .standard else { return false }
+        pendingSilence = nil
+        guard candidate.endpoint == endpoint, candidate.path == routes.path() else { return false }
+        udp.mark(candidate.endpoint, path: candidate.path)
+        return true
+    }
+
     private func applyDesktopConfirmation(_ active: VNCSession) {
         guard canvasActive, session === active, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true, active.transportPicture != nil else { return }
-        if let candidate = pendingSilence, isInputReady {
-            pendingSilence = nil
-            if allowsSavedPasswordEntry, !lockIndicated, !lockSignal.isLocked, !active.loginPasswordPromptPending,
-               candidate.endpoint == endpoint, candidate.path == routes.path(),
-               active.configuration.videoQualityMode == .standard, active.transportPicture == .standard {
-                udp.mark(candidate.endpoint, path: candidate.path)
-            }
-        }
+        _ = promoteSilence(active)
         evidence.confirmedDesktop()
         lockIndicated = false
         reconcileAudio()

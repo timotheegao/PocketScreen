@@ -342,7 +342,7 @@
 "Sent to Mac" = "Sent to Mac";
 "Paste sent to Mac" = "Paste sent to Mac";
 "Mac clipboard copied" = "Mac clipboard copied";
-"macOS may limit physical 5K displays to 30 fps. Match Window offers 2× Retina at up to 60 fps in High Performance with Full bitrate. In Standard, Data Saver (Constrained) uses 1× to reduce traffic." = "macOS may limit physical 5K displays to 30 fps. Match Window offers 2× Retina at up to 60 fps in High Performance with Full bitrate. In Standard, Data Saver (Constrained) uses 1× to reduce traffic.";
+"macOS may limit physical 5K displays to 30 fps. Match Window offers 2× Retina at up to 60 fps in High Performance with Full bitrate. In Standard, Data Saver (Constrained) uses 1× for Match Window and can halve each dimension on a single physical display." = "macOS may limit physical 5K displays to 30 fps. Match Window offers 2× Retina at up to 60 fps in High Performance with Full bitrate. In Standard, Data Saver (Constrained) uses 1× for Match Window and can halve each dimension on a single physical display.";
 "Optimizing Display…" = "Optimizing Display…";
 "Standard · No media" = "Standard · No media";
 "Media is unreachable. Using Standard temporarily without Mac audio." = "Media is unreachable. Using Standard temporarily without Mac audio.";

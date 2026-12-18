@@ -31,6 +31,8 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var lockOverlay: Data?
         var rejectHalf = false
         var echoesDCT = false
+        var lidGate: DispatchSemaphore?
+        var secondBandGate: DispatchSemaphore?
         var closeAfterGreeting = false
         var closeBeforeGreeting = false
 
@@ -50,7 +52,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
     enum AppleDesktop: Sendable {
         case blackholeMedia, senderReport, symmetricMedia, silentMedia, lockedBeforeKey
         case slow5K, silentStandard, tiled, dct, streaming, pressure
-        case physicalResize, scaled, scaledEncrypted
+        case physicalResize, scaled, scaledEncrypted, clamshell, lockedPhysical, fullscreen
     }
 
     enum Input: Equatable {
@@ -222,10 +224,11 @@ final class LoopbackRFBServer: @unchecked Sendable {
         if apple != nil {
             name = Data(count: AppleServerCapabilities.serverInitPrefixByteCount)
             name[6 + 2] = apple == .scaledEncrypted ? 0xa0 : 0x20 // command 0x12, SetEncryption
-            if apple == .tiled || apple == .streaming { name[6 + 3] = 0x04 } // command 29, virtual display
+            if apple == .tiled || apple == .streaming || apple == .lockedPhysical { name[6 + 3] = 0x04 } // command 29, virtual display
         }
         name.append(Data("Loopback Desktop".utf8))
         var packet = Data([.slow5K, .streaming, .pressure, .scaled, .scaledEncrypted].contains(apple) ? [20, 0, 11, 64] : [0, 160, 0, apple == .dct ? 128 : 96])
+        if apple == .clamshell || apple == .lockedPhysical { packet = Data([0x1a, 0xd0, 8, 0x70]) }
         packet.append(contentsOf: [
             32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0
         ])
@@ -502,6 +505,8 @@ private extension LoopbackRFBServer {
         defer { if let udp { Darwin.close(udp) } }
         let scaling = desktop == .scaled || desktop == .scaledEncrypted
         var scale = 1.0
+        var physical: (id: UInt16, width: UInt16, height: UInt16) = (42, 5120, 2880)
+        var lidChanged = false
         var needsReference = false
         var updates = 0
         var subscription: Data?
@@ -509,6 +514,22 @@ private extension LoopbackRFBServer {
         var nextFrame: ContinuousClock.Instant?
         let band = Self.dctFrame(width: 512, height: 288, patterned: true)
         while true {
+            if let gate = script.lidGate, !lidChanged, subscription != nil {
+                if gate.wait(timeout: .now()) == .success {
+                    lidChanged = true
+                    if scaling {
+                        physical = (77, 3024, 1964)
+                        needsReference = true
+                    } else {
+                        physical = (77, 5120, 2880)
+                        pendingSeed = (5120, 2880)
+                    }
+                    try send(stream.frame(Self.displays([physical], scale: scale)), to: client)
+                } else {
+                    var pending = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+                    if poll(&pending, 1, 10) == 0 { continue }
+                }
+            }
             if let due = nextFrame {
                 if due <= .now {
                     try send(stream.frame(band), to: client)
@@ -544,33 +565,38 @@ private extension LoopbackRFBServer {
                 guard message.count == offset + 8, word(message, at: offset) == 0,
                       word(message, at: offset + 2) == 0 else { throw Fault.unexpectedInput }
                 let w = word(message, at: offset + 4), h = word(message, at: offset + 6)
-                guard (Double(w) / scale).rounded() == 5120, (Double(h) / scale).rounded() == 2880 else {
+                guard Double(w) == Double(physical.width) * scale, Double(h) == Double(physical.height) * scale else {
                     throw Fault.unexpectedInput
                 }
                 if message[0] == 9 {
+                    subscription = Data(message.suffix(8))
                     recording.withLock { traffic.intervals.append(word(message, at: 6)) }
                 } else if updates == 0 {
                     updates = 1
-                    var layout = Self.displays([(42, 5120, 2880)])
+                    var layout = Self.displays([physical])
+                    // Quantization tables and the initial layout share a credit.
+                    layout[3] = 2
+                    layout.append(Self.dctTables.dropFirst(4))
                     if script.lockOverlay != nil { layout[35] = 0x1c }
                     try send(stream.frame(layout), to: client)
                 } else if needsReference {
                     guard message[1] == 0 else { throw Fault.unexpectedInput }
                     needsReference = false
                     recording.withLock { traffic.regions.append(.resize(w, h)) }
-                    var resize = Self.physicalResize
-                    resize.replaceSubrange(8..<12, with: message.suffix(4))
+                    var resize = Self.displays([physical], scale: scale)
+                    if script.lockOverlay != nil { resize[35] = 0x1c }
                     if script.rejectHalf && scale == 0.5 {
-                        resize[9] = 8
-                        try send(stream.frame(resize), to: client)
+                        try send(stream.frame(Self.displays([physical])), to: client)
                         continue
                     }
-                    var pixels = Self.dctFrame(width: w, height: h)
+                    var pixels = Self.dctFrame(width: w, height: h, patterned: script.lidGate != nil)
                     if let overlay = script.lockOverlay {
                         pixels[3] = 2
                         pixels.append(overlay)
                     }
-                    try send(stream.frame(resize) + stream.frame(Self.dctTables) + stream.frame(pixels), to: client)
+                    // An unsolicited half-scale hotplug has already sent 1105.
+                    let announce = !lidChanged || scale == 1
+                    try send((announce ? stream.frame(resize) : Data()) + stream.frame(pixels), to: client)
                 } else {
                     recording.withLock { traffic.competingRequests += 1 }
                 }
@@ -646,6 +672,14 @@ private extension LoopbackRFBServer {
                     inputs.append(.resize(dimensions[0], dimensions[1]))
                     traffic.modes.append(dimensions)
                 }
+                if desktop == .lockedPhysical {
+                    // vfb=0. The requested virtual screen never came online,
+                    // and the selected internal screen has disappeared.
+                    var locked = Self.displays([(77, 5120, 2880), (88, 1920, 1080)])
+                    locked[35] = 0x1c
+                    pendingSeed = (5120, 2880)
+                    try send(stream.frame(locked), to: client)
+                }
                 if desktop == .streaming {
                     var layout = Self.displays([(7, dimensions[0], dimensions[1])])
                     if let subscription {
@@ -706,17 +740,38 @@ private extension LoopbackRFBServer {
                           word(message, at: 6) == width, word(message, at: 8) == height else { throw Fault.unexpectedInput }
                     pendingSeed = nil
                     recording.withLock { traffic.resizeSeeds.append(.resize(width, height)) }
+                    if desktop == .clamshell || desktop == .lockedPhysical {
+                        let top = Self.dctFrame(width: width, height: 1440, patterned: true)
+                        try send(stream.frame(top), to: client)
+                        try sendCursor(137, 42, to: client, stream: stream)
+                        if script.secondBandGate?.wait(timeout: .now() + 15) == .timedOut { throw Fault.system(ETIMEDOUT) }
+                        let bottom = Self.dctFrame(width: width, height: 1440, patterned: true, originY: 1440)
+                        try send(stream.frame(bottom), to: client)
+                        continue
+                    }
                     let base = Self.dctFrame(width: width, height: height)
                     let refinement = Self.dctRefinement(x: width - 8, y: height - 8)
                     try send(stream.frame(base) + stream.frame(refinement), to: client)
                     if desktop == .physicalResize {
-                        // A repeated DesktopSize with unchanged bounds needs no seed.
+                        // A repeated layout with unchanged bounds needs no seed.
                         try send(stream.frame(Self.physicalResize), to: client)
                     }
                     continue
                 }
                 updates += 1
                 switch (desktop, updates) {
+                case (.clamshell, 1), (.lockedPhysical, 1), (.fullscreen, 1):
+                    guard encodings.contains(1105), encodings.contains(1101) else { throw Fault.unexpectedInput }
+                    var layout = desktop == .fullscreen ? Self.displays([(42, 160, 96)])
+                        : Self.displays([(42, 3024, 1964), (77, 3840, 2160)])
+                    layout[3] = 2
+                    layout.append(Self.dctTables.dropFirst(4))
+                    try send(stream.frame(layout), to: client)
+                case (.clamshell, 2), (.lockedPhysical, 2), (.fullscreen, 2):
+                    let w = word(message, at: 6), h = word(message, at: 8)
+                    guard message[1] == 0 else { throw Fault.unexpectedInput }
+                    recording.withLock { traffic.regions.append(.resize(w, h)) }
+                    try send(stream.frame(Self.dctFrame(width: w, height: h, patterned: desktop != .fullscreen)), to: client)
                 case (.slow5K, 1): try sendSlow5KFrame(to: client, stream: stream)
                 case (.tiled, 1), (.dct, 2):
                     let frame = tiledFrame(dct: desktop == .dct)
@@ -881,7 +936,7 @@ extension LoopbackRFBServer {
         try serve(pair[1])
     }
 
-    static func displays(_ screens: [(id: UInt16, width: UInt16, height: UInt16)]) -> Data {
+    static func displays(_ screens: [(id: UInt16, width: UInt16, height: UInt16)], scale: Double = 1) -> Data {
         var message = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 81])
         var info = Data(count: 22 + 56 * screens.count)
         func put(_ value: UInt16, at index: Int) {
@@ -895,18 +950,20 @@ extension LoopbackRFBServer {
         var x: UInt16 = 0
         for (index, display) in screens.enumerated() {
             let start = 22 + 56 * index
+            withUnsafeBytes(of: scale.bitPattern.bigEndian) { info.replaceSubrange(start + 8..<start + 16, with: $0) }
             put(display.id, at: start + 18)
             put(x, at: start + 30)
-            put(display.height, at: start + 32)
-            x += display.width
+            put(UInt16((Double(display.height) * scale).rounded()), at: start + 32)
+            x += UInt16((Double(display.width) * scale).rounded())
             put(x, at: start + 34)
         }
+        put(x, at: 8)
+        put(UInt16((Double(screens.map(\.height).max() ?? 0) * scale).rounded()), at: 10)
         message.append(info)
         return message
     }
 
-    // DesktopSize (-223) expands the physical 160 × 96 framebuffer.
-    private static let physicalResize = Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 192, 0, 128, 255, 255, 255, 33])
+    private static let physicalResize = displays([(42, 192, 128)])
 
     private static func dctRefinement(x: UInt16, y: UInt16) -> Data {
         var frame = Data([0, 0, 0, 1])
@@ -920,8 +977,9 @@ extension LoopbackRFBServer {
 
     /// A real 1011 type-0 run, either neutral gray or a two-color mask with
     /// eight explicit rows per tile. The decoder consumes the entire body.
-    static func dctFrame(width: UInt16, height: UInt16, patterned: Bool = false) -> Data {
-        var frame = Data([0, 0, 0, 1, 0, 0, 0, 0])
+    static func dctFrame(width: UInt16, height: UInt16, patterned: Bool = false, originY: UInt16 = 0) -> Data {
+        var frame = Data([0, 0, 0, 1, 0, 0])
+        withUnsafeBytes(of: originY.bigEndian) { frame.append(contentsOf: $0) }
         withUnsafeBytes(of: width.bigEndian) { frame.append(contentsOf: $0) }
         withUnsafeBytes(of: height.bigEndian) { frame.append(contentsOf: $0) }
         frame.append(contentsOf: [0, 0, 3, 243])
@@ -940,8 +998,18 @@ extension LoopbackRFBServer {
         commands.append(carry)
         var body = Data([0, 0, 0, 0, 0, UInt8(6 + commands.count)] + commands)
         if patterned {
-            var masks = Data(repeating: 0xaa, count: tiles * 9)
-            for offset in stride(from: 0, to: masks.count, by: 9) { masks[offset] = 0 }
+            // Each mask varies with both the absolute scanline and tile
+            // column. A row wrap or a duplicated band changes the pattern.
+            var masks = Data(count: tiles * 9)
+            let columns = (Int(width) + 7) / 8
+            masks.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                for tile in 0..<tiles {
+                    let x = tile % columns, y = Int(originY) + tile / columns * 8
+                    for row in 0..<8 {
+                        bytes[tile * 9 + row + 1] = UInt8(truncatingIfNeeded: x * 37 + (y + row) * 13 + 0x55)
+                    }
+                }
+            }
             body.append(masks)
         } else {
             // Command 5 stores coefficient state for later type-1 refinement.

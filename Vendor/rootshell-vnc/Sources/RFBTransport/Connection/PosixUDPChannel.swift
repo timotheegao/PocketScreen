@@ -392,12 +392,7 @@ public actor PosixUDPChannel {
             closeFD()
             throw VNCProtocolError.ioError("UDP IPv6 only failed")
         }
-        setBoolOption(SO_NOSIGPIPE)
-
-        if enableReusePort {
-            setBoolOption(SO_REUSEADDR)
-            setBoolOption(SO_REUSEPORT)
-        }
+        configureSocketOptions(sock)
 
         // Apple's HEVC media bursts hard; the default receive buffer holds only
         // tens of milliseconds, so processing bursts drop packets and shred
@@ -551,25 +546,36 @@ public actor PosixUDPChannel {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard epoch == nil || epoch == generation else { throw CancellationError() }
-        let target = stream.flatMap { feedback[$0] }.flatMap { origin -> UDPOrigin? in
-            guard origin.fd == fd || UInt(origin.fd) == companion?.handle,
-                  DispatchTime.now().uptimeNanoseconds &- origin.timestamp < 3_000_000_000
-            else { return nil }
-            return origin
-        }
-        let sent: Int = data.withUnsafeBytes { raw in
-            if let destination = target?.address ?? sendDestination {
-                return withUnsafePointer(to: destination) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.sendto(target?.fd ?? fd, raw.baseAddress, raw.count, 0, $0, socklen_t(destination.ss_len))
+        // Freshness is checked when learning a route. A static desktop may
+        // stop sending RTP for much longer than a feedback interval.
+        func sendPacket(to target: UDPOrigin?) -> Int {
+            let sent = data.withUnsafeBytes { raw in
+                if let destination = target?.address ?? sendDestination {
+                    return withUnsafePointer(to: destination) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.sendto(target?.fd ?? fd, raw.baseAddress, raw.count, 0, $0, socklen_t(destination.ss_len))
+                        }
                     }
                 }
+                return Darwin.send(fd, raw.baseAddress, raw.count, 0)
             }
-            return Darwin.send(fd, raw.baseAddress, raw.count, 0)
+            if slot.firstSendErrno == nil { slot.firstSendErrno = sent < 0 ? errno : 0 }
+            if sent < 0 { slot.sendErrors += 1 }
+            return sent
         }
-        let error = sent < 0 ? errno : 0
-        if slot.firstSendErrno == nil { slot.firstSendErrno = error }
-        if sent < 0 { slot.sendErrors += 1 }
+        let sent: Int
+        if let stream, let route = feedback[stream],
+           route.fd == fd || UInt(route.fd) == companion?.handle {
+            let result = sendPacket(to: route)
+            if result < 0 {
+                feedback[stream] = nil
+                sent = sendPacket(to: nil)
+            } else {
+                sent = result
+            }
+        } else {
+            sent = sendPacket(to: nil)
+        }
         if sent >= 0, stream != nil, slot.firstProtectedFeedbackMs == nil {
             slot.firstProtectedFeedbackMs = (DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000
         }
@@ -657,9 +663,16 @@ public actor PosixUDPChannel {
         }
     }
 
-    private func setBoolOption(_ option: Int32) {
-        var value: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, option, &value, socklen_t(MemoryLayout<Int32>.size))
+    private func configureSocketOptions(_ socket: Int32) {
+        func enable(_ option: Int32) {
+            var value: Int32 = 1
+            _ = setsockopt(socket, SOL_SOCKET, option, &value, socklen_t(MemoryLayout<Int32>.size))
+        }
+        enable(SO_NOSIGPIPE)
+        if enableReusePort {
+            enable(SO_REUSEADDR)
+            enable(SO_REUSEPORT)
+        }
     }
 
     /// Darwin can reject an oversized request outright. Keep the largest
@@ -693,6 +706,7 @@ public actor PosixUDPChannel {
         Self.setPort(port, in: &address)
         let sock = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0)
         guard sock >= 0 else { return }
+        configureSocketOptions(sock)
         let length = socklen_t(address.ss_len)
         guard (!ipv6 || Self.ipv6Only(sock)), withUnsafePointer(to: address, {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(sock, $0, length) == 0 }

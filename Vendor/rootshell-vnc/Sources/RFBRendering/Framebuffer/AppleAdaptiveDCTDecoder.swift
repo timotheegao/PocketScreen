@@ -803,6 +803,14 @@ final class AppleAdaptiveDCTDecoder {
         }
     }
 
+    /// Invalidate an active tile grid on the resize itself, even if another
+    /// resize returns to the old size before a base arrives. Portable-only
+    /// sessions keep the grid unallocated until their first DCT rectangle.
+    func framebufferDidResize(width: Int, height: Int) {
+        guard framebufferWidth > 0 else { return }
+        ensureFramebuffer(width: width, height: height)
+    }
+
     private func ensureFramebuffer(width: Int, height: Int) {
         guard width != framebufferWidth || height != framebufferHeight else { return }
         framebufferWidth = width

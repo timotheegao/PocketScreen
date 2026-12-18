@@ -304,6 +304,7 @@ public final class FramebufferRenderer: @unchecked Sendable {
     /// Handle desktop resize.
     public func handleDesktopResize(width: UInt16, height: UInt16) {
         framebuffer.resize(width: Int(width), height: Int(height))
+        appleDCTDecoder.framebufferDidResize(width: Int(width), height: Int(height))
         surfacePool.markFullDirty(width: framebuffer.width, height: framebuffer.height)
     }
 }
