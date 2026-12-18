@@ -4,6 +4,13 @@ import Foundation
 ///
 /// All methods are static — `MessageWriter` is a namespace, not an instance type.
 public enum MessageWriter: Sendable {
+    public static func writeAppleServerScaling(half: Bool) -> Data {
+        var data = Data([8, 0])
+        let scale: Double = half ? 0.5 : 1
+        withUnsafeBytes(of: scale.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        return data
+    }
+
 
     // MARK: - Client → Server messages
 

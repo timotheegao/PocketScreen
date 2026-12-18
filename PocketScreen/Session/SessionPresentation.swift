@@ -12,6 +12,13 @@ enum RenderPath { case standard, video }
 struct CanvasPresentation: Equatable {
     var path: RenderPath?
     var region = CGRect.zero
+    var scale: CGFloat = 1
+
+    func echo(_ local: CGPoint) -> CGPoint {
+        let (x, y) = coordinates(local)
+        return CGPoint(x: floor(CGFloat(x) * scale) - region.minX,
+                       y: floor(CGFloat(y) * scale) - region.minY)
+    }
 
     mutating func receive(highPerformance: Bool, picture: VNCSession.PicturePath?, region: CGRect) {
         guard !region.isEmpty else { return }
@@ -25,7 +32,9 @@ struct CanvasPresentation: Equatable {
     func coordinates(_ local: CGPoint) -> (UInt16, UInt16) {
         func axis(_ value: CGFloat, origin: CGFloat, limit: CGFloat) -> UInt16 {
             guard value.isFinite else { return 0 }
-            let pixel = origin + min(max(0, value), max(0, limit - 1))
+            // Keep subpixel precision until the one desktop-space rounding.
+            let pixel = scale == 1 ? origin + min(max(0, value), max(0, limit - 1))
+                : min(((origin + max(0, value)) / scale).rounded(), (origin + limit) / scale - 1)
             return UInt16(min(max(0, pixel), CGFloat(UInt16.max)))
         }
         return (axis(local.x, origin: region.minX, limit: region.width),
@@ -70,9 +79,10 @@ enum MatchClientViewport {
     }
 
     static func target(for viewport: CGSize, isPad: Bool = false,
-                       constrainedFramebuffer: Bool = false) -> RemoteDisplaySize? {
+                       constrainedFramebuffer: Bool = false, constrainedVideo: Bool = false) -> RemoteDisplaySize? {
         RemoteDisplaySize.matching(viewSize: viewport, expandsSmallWorkspaces: !isPad,
-                                   constrainedFramebuffer: constrainedFramebuffer)
+                                   constrainedFramebuffer: constrainedFramebuffer,
+                                   videoPixelLimit: constrainedVideo ? (isPad ? 3_700_000 : 2_000_000) : nil)
     }
 }
 

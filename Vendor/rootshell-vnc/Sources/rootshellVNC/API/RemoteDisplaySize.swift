@@ -20,14 +20,29 @@ public struct RemoteDisplaySize: Sendable, Equatable {
 
     /// Phone clients expand small viewports to a 1024×600-point workspace.
     /// Tablet windows can request their native point size. Both paths preserve
-    /// the aspect ratio. Only constrained TCP uses a 1× backing store.
+    /// the aspect ratio. Constrained video can also use 1× for small workspaces.
     public static func matching(viewSize: CGSize, expandsSmallWorkspaces: Bool = true,
-                                constrainedFramebuffer: Bool = false) -> RemoteDisplaySize? {
+                                constrainedFramebuffer: Bool = false, videoPixelLimit: Int? = nil) -> RemoteDisplaySize? {
         guard viewSize.width.isFinite,
               viewSize.height.isFinite,
               viewSize.width >= 1,
               viewSize.height >= 1 else { return nil }
 
+        // Bound the existing Retina target, including its small-workspace
+        // policy. At phone sizes a 2× fit would leave less than 600 points
+        // on the short axis. Use 1× there, without exceeding the Retina fit.
+        if let videoPixelLimit, !constrainedFramebuffer {
+            guard let full = matching(viewSize: viewSize, expandsSmallWorkspaces: expandsSmallWorkspaces),
+                  videoPixelLimit > 0 else { return nil }
+            let w = CGFloat(full.pixelWidth), h = CGFloat(full.pixelHeight)
+            let fit = min(1, sqrt(CGFloat(videoPixelLimit) / (w * h)))
+            let width = UInt16(w * fit / 16) * 16
+            let height = UInt16(h * fit / 16) * 16
+            guard width > 0, height > 0 else { return nil }
+            let density: UInt16 = width >= 2048 && height >= 1200 ? 2 : 1
+            return Self(pixelWidth: width, pixelHeight: height,
+                        pointWidth: width / density, pointHeight: height / density)
+        }
         let uiScale = constrainedFramebuffer ? 1 : 2
         let workspaceScale = expandsSmallWorkspaces ? max(
             1,

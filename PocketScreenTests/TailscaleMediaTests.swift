@@ -62,7 +62,7 @@ struct TailscaleMediaTests {
         #expect(channel.receiveWaiterCountForTesting == 0)
     }
 
-    @Test func lateForwardedSRTPKeepsHighPerformanceAndReturnsProtectedFeedbackToPeer() async throws {
+    @Test func lateForwardedSRTPReturnsProtectedFeedbackToAuthenticatedSockets() async throws {
         let fixture = try MediaFixture([.apple(), .apple(.symmetricMedia)])
         for (port, peer) in fixture.peers { try peer.openReturnPath(host: fixture.host, port: port) }
         let client = RootshellSessionClient()
@@ -72,27 +72,47 @@ struct TailscaleMediaTests {
         }
         try await wait { fixture.server.didReceiveMediaAnswer }
         let start = try #require(await client.diagnosticSnapshot()?.statistics?.transport.udpProbeStarted)
+        let ipv6 = try TestSocket(host: "::1")
+        let other = try TestSocket(host: IPv4Address.loopback.debugDescription)
         // Model a first packet that misses the old 2.6 s deadline.
         try await Task.sleep(until: start + .milliseconds(2850), clock: .continuous)
         for port in Self.ports {
             let peer = try #require(fixture.peers[port])
             #expect(peer.drain().first == Self.keepalive)
             let wire = try fixture.protectedRTP(port, sequence: 1)
-            try fixture.forwarder.send(wire, to: port)
+            let source = port == 5900 ? ipv6 : fixture.forwarder
+            try source.send(wire, to: port)
         }
-        try await Task.sleep(until: start + .milliseconds(4100), clock: .continuous)
+        var audio: [Data] = []
+        try await wait {
+            audio += ipv6.drain()
+            return !audio.isEmpty
+        }
+        #expect(start.duration(to: .now) < .milliseconds(3300))
+        let key = try #require(fixture.server.frameTraffic.mediaKeys[5900]?.outbound)
+        let feedback = try AppleSRTCPContext(mediaKey: key)
+        let early = try feedback.unprotect(try #require(audio.first))
+        #expect(early.count == 44 && early[1] == 201 && early[33] == 202)
+        try ipv6.send(fixture.protectedRTP(5900, sequence: 3), to: 5900)
+        try await Task.sleep(for: .milliseconds(50))
+        for sequence: UInt8 in [2, 1, 3] {
+            try other.send(fixture.protectedRTP(5900, sequence: sequence), to: 5900)
+        }
+        try other.send(Self.keepalive, to: 5900)
+        try other.send(fixture.protectedRTP(5901, sequence: 4), to: 5900)
+        try await Task.sleep(until: start + .milliseconds(4200), clock: .continuous)
         let stats = try #require(await client.diagnosticSnapshot()?.statistics?.transport)
         #expect(stats.receivedMediaDatagram && stats.isHighPerformanceMode)
-        #expect(stats.videoSourceCount == 1 && stats.audioPacketsReceived == 1)
-        #expect(stats.mediaUDP.loopbackPackets == 2 && stats.mediaUDP.srtpAccepted == 2)
+        #expect(stats.videoSourceCount == 1 && stats.audioPacketsReceived == 3)
+        #expect(stats.mediaUDP.loopbackPackets == 8 && stats.mediaUDP.srtpAccepted == 4)
         #expect(client.state == .connected && fixture.server.clientInits == [0xc1])
-        for port in Self.ports {
-            let peer = try #require(fixture.peers[port])
-            let key = try #require(fixture.server.frameTraffic.mediaKeys[port]?.outbound)
-            let feedback = try AppleSRTCPContext(mediaKey: key)
-            #expect(peer.drain().contains { (try? feedback.unprotect($0)) != nil })
-        }
-        #expect(fixture.forwarder.drain().isEmpty)
+        let videoKey = try #require(fixture.server.frameTraffic.mediaKeys[5901]?.outbound)
+        let video = try AppleSRTCPContext(mediaKey: videoKey)
+        #expect(fixture.forwarder.drain().contains { (try? video.unprotect($0)) != nil })
+        #expect(ipv6.drain().contains { (try? feedback.unprotect($0)) != nil })
+        #expect(other.drain().isEmpty)
+        #expect(ipv6.lastSource == 5900 && fixture.forwarder.lastSource == 5901)
+        for peer in fixture.peers.values { #expect(peer.drain().allSatisfy { $0 == Self.keepalive }) }
         client.disconnect()
         try await wait { fixture.server.closedCount == 2 && !MediaFixture.hasWildcardReceiver }
     }
@@ -179,7 +199,10 @@ struct TailscaleMediaTests {
 
     private func wait(_ condition: () -> Bool, at location: SourceLocation = #_sourceLocation) async throws {
         let deadline = ContinuousClock.now + .seconds(6)
-        while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        while ContinuousClock.now < deadline {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         try #require(condition(), sourceLocation: location)
     }
 }
@@ -188,11 +211,20 @@ private typealias Fault = LoopbackRFBServer.Fault
 
 private final class TestSocket {
     private let fd: Int32
+    private let ipv6: Bool
+    private(set) var lastSource: UInt16?
 
     init(host: String, port: UInt16 = 0) throws {
-        let socket = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        ipv6 = host == "::1"
+        let socket = Darwin.socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0)
         guard socket >= 0 else { throw Fault.system(errno) }
         var reuse: Int32 = 1
+        if ipv6 {
+            guard setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &reuse, 4) == 0 else {
+                Darwin.close(socket)
+                throw Fault.system(errno)
+            }
+        }
         _ = setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &reuse, socklen_t(MemoryLayout<Int32>.size))
         guard setsockopt(socket, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0,
               Self.address(host, port, { Darwin.bind(socket, $0, $1) }) == 0 else {
@@ -206,6 +238,16 @@ private final class TestSocket {
     deinit { Darwin.close(fd) }
 
     private static func address<T>(_ host: String, _ port: UInt16, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
+        if host == "::1" {
+            var address = sockaddr_in6()
+            address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            address.sin6_family = sa_family_t(AF_INET6)
+            address.sin6_addr = in6addr_loopback
+            address.sin6_port = port.bigEndian
+            return withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+            }
+        }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -218,7 +260,7 @@ private final class TestSocket {
 
     func send(_ data: Data, to port: UInt16) throws {
         let sent = data.withUnsafeBytes { bytes in
-            Self.address(IPv4Address.loopback.debugDescription, port) {
+            Self.address(ipv6 ? "::1" : IPv4Address.loopback.debugDescription, port) {
                 Darwin.sendto(fd, bytes.baseAddress, bytes.count, 0, $0, $1)
             }
         }
@@ -238,7 +280,16 @@ private final class TestSocket {
         var packets: [Data] = []
         var buffer = [UInt8](repeating: 0, count: 2048)
         while true {
-            let count = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
+            var address = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let count = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(fd, &buffer, buffer.count, MSG_DONTWAIT, $0, &length)
+                }
+            }
+            if count > 0 {
+                lastSource = withUnsafeBytes(of: address) { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 2, as: UInt16.self)) }
+            }
             guard count > 0 else { return packets }
             if count > 1 { packets.append(Data(buffer.prefix(count))) }
         }
@@ -336,5 +387,112 @@ private struct MediaFixture {
         let tag = HMAC<Insecure.SHA1>.authenticationCode(for: wire + Data(count: 4), using: macKey)
         wire.append(contentsOf: tag.prefix(10))
         return wire
+    }
+}
+
+extension TailscaleMediaTests {
+    @Test func verifiedSenderReportChangesOnlyItsOwnFeedbackAndArchivesCounts() async throws {
+        let fixture = try MediaFixture([.apple(.symmetricMedia), .apple(.symmetricMedia)])
+        let directory = URL.cachesDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = MediaUDPArchive(directory: directory)
+        func connect(_ attempt: Int) async throws -> TransportSession {
+            let session = MediaUDPArchive.$shared.withValue(archive) {
+                TransportSession(
+                    host: IPv4Address.loopback.debugDescription, port: fixture.server.port,
+                    password: "fixture", username: "fixture",
+                    preferredEncodings: [.appleH264, .mediaStreamOffer, .raw],
+                    appleMediaBandwidthProfile: .constrained, usesTailscaleRoute: true,
+                    securityPolicy: .macAuthentication)
+            }
+            try await PosixUDPChannel.$mediaPeerForTesting.withValue(fixture.host) {
+                try await session.connect()
+            }
+            try await wait { fixture.server.frameTraffic.answers.count == attempt }
+            return session
+        }
+        let ipv6 = try TestSocket(host: "::1")
+        let old = try await connect(1)
+        let oldReport = try fixture.protectedReport(5900)
+        let oldRTP = try fixture.protectedRTP(5900, sequence: 1)
+        try ipv6.send(oldRTP, to: 5900)
+        try await wait { !ipv6.drain().isEmpty }
+        await old.disconnect()
+        try await wait { !MediaFixture.hasWildcardReceiver }
+        let session = try await connect(2)
+        defer { Task { await session.disconnect() } }
+        try ipv6.send(oldReport, to: 5900)
+        try ipv6.send(oldRTP, to: 5900)
+        try ipv6.send(Self.keepalive, to: 5900)
+        try await Task.sleep(for: .milliseconds(100))
+        let before = await session.statisticsSnapshot()
+        #expect(!before.receivedMediaDatagram && ipv6.drain().isEmpty)
+        try fixture.forwarder.send(fixture.protectedRTP(5900, sequence: 1), to: 5900)
+        try await wait { !fixture.forwarder.drain().isEmpty }
+        let report = try fixture.protectedReport(5900)
+        try ipv6.send(report, to: 5900)
+        try await Task.sleep(for: .milliseconds(100))
+        try fixture.forwarder.send(report, to: 5900)
+        let key = try #require(fixture.server.frameTraffic.mediaKeys[5900]?.outbound)
+        let feedback = try AppleSRTCPContext(mediaKey: key)
+        try await wait { ipv6.drain().contains { (try? feedback.unprotect($0))?.count == 44 } }
+        #expect(ipv6.lastSource == 5900 && fixture.forwarder.drain().isEmpty)
+        let stats = await session.statisticsSnapshot()
+        #expect(stats.mediaUDP.srtcpAccepted == 1 && stats.mediaUDP.srtpAccepted == 1)
+        // A delayed callback from a retired renderer may not overwrite a
+        // replacement transport's current surface dimensions.
+        await session.noteMediaPicture(width: 1920, height: 1088, generation: 1)
+        await session.noteMediaPicture(width: 5120, height: 2880, generation: 0)
+        await session.disconnect()
+        archive.flush()
+        let saved = try Data(contentsOf: archive.url)
+        let json = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        #expect(json["generation"] as? Int == 2 && json["reason"] as? String == "ended")
+        #expect(json["path"] as? String == "tailscale" && json["elapsedMs"] != nil)
+        #expect(json["negotiatedPixels"] != nil && json["firstPictureMs"] != nil)
+        #expect(json["receivedPixels"] as? [Int] == [1920, 1088])
+        let slots = try #require(json["slots"] as? [[String: Any]])
+        let audio = try #require(slots.first { $0["streamIndex"] as? Int == 0 })
+        #expect(audio["bound"] as? Bool == true && audio["companionBound"] as? Bool == true)
+        #expect(audio["family"] as? Int == 4 && audio["companionFamily"] as? Int == 6)
+        #expect(audio["firstSendErrno"] as? Int == 0)
+        #expect(audio["firstValidMs"] != nil && audio["firstProtectedFeedbackMs"] != nil)
+        let sources = try #require(audio["sources"] as? [String: [String: Int]])
+        #expect(Set(sources.keys) == ["direct", "v4-loop", "v6-loop"])
+        #expect(sources["v4-loop"]?["replay"] == 1 && sources["v6-loop"]?["valid"] == 1)
+        #expect(sources["v6-loop"]?["rejected"] == 3)
+        let text = String(decoding: saved, as: UTF8.self)
+        for forbidden in [fixture.host, IPv4Address.loopback.debugDescription, "::1", "fixture", "Loopback Desktop",
+                          key.base64EncodedString(), report.base64EncodedString(), "address", "password", "SSRC"] {
+            #expect(!text.contains(forbidden))
+        }
+        archive.write(MediaUDPRecord(generation: 1, path: .direct, elapsedMs: 0,
+                                     negotiatedPixels: [], receivedPixels: [], firstPictureMs: nil,
+                                     slots: [], reason: .locked))
+        archive.flush()
+        #expect(try Data(contentsOf: archive.url) == saved)
+    }
+
+    @Test func ipv6PrimaryAcceptsIPv4CompanionAndRejectsRetiredMetadata() async throws {
+        let host = try #require(IPv6Address(Data([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) + Data(repeating: 1, count: 10)))
+        let channel = PosixUDPChannel(localPort: 0, remoteHost: host.debugDescription, remotePort: 5901,
+                                      remoteAddressFamily: .ipv6, allowLoopbackForwarding: true, enableReusePort: true)
+        channel.beginMedia(1, start: DispatchTime.now().uptimeNanoseconds)
+        try await channel.start()
+        defer { Task { await channel.close() } }
+        let source = try TestSocket(host: IPv4Address.loopback.debugDescription)
+        let port = try #require(await channel.localPort)
+        try source.send(Self.keepalive, to: port)
+        try await wait { channel.ingressCounts.loopback == 1 }
+        let packet = try await channel.receiveDatagram()
+        #expect(packet.origin?.kind == "v4-loop" && channel.mediaSlot.companionFamily == 4)
+        channel.beginMedia(2, start: DispatchTime.now().uptimeNanoseconds)
+        #expect(!channel.authenticated(packet.origin, ssrc: 7, index: 1, stream: 1, rtp: true))
+        await #expect(throws: CancellationError.self) {
+            try await channel.sendFeedback(Data([1]), stream: 1, generation: 1)
+        }
+        #expect(source.drain().isEmpty)
+        await channel.close()
     }
 }

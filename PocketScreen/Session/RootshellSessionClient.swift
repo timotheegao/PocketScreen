@@ -24,12 +24,19 @@ final class RootshellSessionClient: RemoteSessionClient {
     @ObservationIgnored private var viewport: CGSize = .zero
     @ObservationIgnored private var padViewport = false
     @ObservationIgnored private var udp = UDPReachability()
+    // A silent probe is only a candidate. The replacement Standard picture
+    // must independently prove an unlocked desktop before the TTL begins.
+    @ObservationIgnored private var pendingSilence: (endpoint: RouteEndpoint, path: PathSnapshot)?
+    @ObservationIgnored private var uninterruptedProbe = false
     @ObservationIgnored private var dialPath = PathSnapshot.unknown
 
     private var viewportTarget: RemoteDisplaySize? {
         let constrained = session?.configuration.videoQualityMode == .standard
             && session?.configuration.highPerformanceBandwidth == .constrained
-        return MatchClientViewport.target(for: viewport, isPad: padViewport, constrainedFramebuffer: constrained)
+        let limitedVideo = session?.configuration.videoQualityMode == .adaptive
+            && session?.configuration.highPerformanceBandwidth == .constrained && displaySizingMode == .matchClient
+        return MatchClientViewport.target(for: viewport, isPad: padViewport, constrainedFramebuffer: constrained,
+                                          constrainedVideo: limitedVideo)
     }
     @ObservationIgnored private var displayCheck: Task<Void, Never>?
     @ObservationIgnored private var retirementAllowance: Duration = .zero
@@ -79,7 +86,9 @@ final class RootshellSessionClient: RemoteSessionClient {
     var reportsLoginWindow: Bool? { session?.reportsLoginWindow }
     var isInputReady: Bool {
         guard canvasActive, status == .connected, let session, session.connectionState.isConnected,
-              !presentation.region.isEmpty else { return false }
+              !session.changingStandardScale, !presentation.region.isEmpty else { return false }
+        if let geometry = session.standardGeometry, session.transportPicture == .standard,
+           geometry.scale != presentation.scale { return false }
         return session.isHighPerformanceMode
             ? session.transportPicture == .video && presentation.path == .video
             : session.transportPicture == .standard && presentation.path == .standard
@@ -157,6 +166,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         account = profile.username
         reconcileAudio()
         let generation = connectionID
+        dialPath = routes.path()
+        uninterruptedProbe = canvasActive
         let task = Task {
             var retriedGreeting = false
             try await routes.connect(profile, isCurrent: { self.connectionID == generation }, password: password,
@@ -302,6 +313,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         let facts = withObservationTracking {
             _ = active.connectionState
             _ = active.remoteAudioPhase
+            _ = active.changingStandardScale
+            _ = active.standardGeometry
             _ = active.clipboardContentSupport
             _ = active.supportsRemoteClipboardRequest
             _ = active.supportsRemoteSharedClipboardControl
@@ -316,10 +329,19 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
         guard state == .connected, active.connectionState.isConnected else { return }
         var next = presentation
-        next.receive(highPerformance: facts.1, picture: facts.0, region: facts.2)
+        if !active.changingStandardScale {
+            next.receive(highPerformance: facts.1, picture: facts.0, region: facts.2)
+            if next.path == .standard, facts.0 == .standard {
+                next.scale = active.standardGeometry?.scale ?? 1
+            }
+        }
         if next != presentation { presentation = next }
         evidence.observe(report: facts.3, prompt: facts.4)
         let lock = lockSignal.isLocked
+        if lock {
+            pendingSilence = nil
+            uninterruptedProbe = false
+        }
         if lock && (!lockIndicated || (lockSignal.state == .locked && approvedTarget != nil)) {
             if performanceMode == .autoHighPerformance && active.configuration.videoQualityMode == .standard {
                 recovery.fellBackForLock()
@@ -330,6 +352,10 @@ final class RootshellSessionClient: RemoteSessionClient {
             lastCheck = nil
         }
         lockIndicated = lock
+        if lock && active.configuration.videoQualityMode == .standard
+            && active.configuration.highPerformanceBandwidth == .constrained {
+            active.updateStandardScale(constrained: true, locked: true)
+        }
         if lock && facts.4 { _ = active.consumeLoginPasswordPromptRequest() }
         if previouslyReady && !isInputReady { releaseInput(active); clipboard.invalidate() }
         previouslyReady = isInputReady
@@ -371,17 +397,23 @@ final class RootshellSessionClient: RemoteSessionClient {
                 guard let self, let active, self.session === active, self.canvasActive,
                       active.connectionState.isConnected, !self.isInputReady else { return }
                 if adaptive {
-                    probeDeadline = await active.silentUDPProbe().map {
+                    let probe = await active.silentUDPProbe()
+                    probeDeadline = probe.map {
                         $0.start + .milliseconds($0.isTailscale ? 3500 : 2600)
                     }
                     guard !Task.isCancelled, self.session === active, self.canvasActive,
                           active.connectionState.isConnected, !self.isInputReady else { return }
                     if let probeDeadline, probeDeadline <= .now, let endpoint = self.endpoint {
-                        if self.dialPath == self.routes.path() {
-                            self.udp.mark(endpoint, path: self.dialPath)
+                        let locked = self.lockIndicated || active.reportsLoginWindow == true
+                            || active.loginPasswordPromptPending || self.lockSignal.isLocked
+                        let eligible = !locked && self.uninterruptedProbe && probe?.cleanDualProbe == true
+                            && self.dialPath == self.routes.path()
+                        let originalPath = self.dialPath
+                        self.fallBackToStandard(active, forLock: locked,
+                                                reason: "UDP probe expired without authenticated media", silent: true)
+                        if eligible, active.configuration.videoQualityMode == .standard {
+                            self.pendingSilence = (endpoint, originalPath)
                         }
-                        self.fallBackToStandard(active, forLock: self.lockIndicated,
-                                                reason: "UDP probe expired without authenticated media")
                         return
                     }
                     guard ContinuousClock.now >= deadline else { continue }
@@ -404,9 +436,11 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
     }
 
-    private func fallBackToStandard(_ active: VNCSession, forLock: Bool, reason: String) {
+    private func fallBackToStandard(_ active: VNCSession, forLock: Bool, reason: String, silent: Bool = false) {
         guard session === active, active.connectionState.isConnected,
               active.configuration.videoQualityMode == .adaptive else { return }
+        active.mediaWillEnd(forLock ? .locked : silent ? .silent :
+            (reason == "first picture deadline" ? .pictureTimeout : .mediaFailure))
         // A fresh ClientInit negotiates the Standard keys and framebuffer
         // subscription together. willReconnect drains the old input stream.
         if reconnect(active, preferences: preferences, forceStandard: true) {
@@ -438,6 +472,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         active.setRemoteAudioPlaybackAllowed(false)
         guard active.reconnect(with: config) else { reconcileAudio(); return false }
         nextConfigurationIsControlled = true
+        pendingSilence = nil
+        uninterruptedProbe = canvasActive && plan.adaptive
         dialPath = routes.path()
         mediaStatus.resolved = plan.bandwidth
         return true
@@ -457,7 +493,14 @@ final class RootshellSessionClient: RemoteSessionClient {
                 && active.configuration.fullBandwidthPixelLimit == draft.fullBandwidthPixelLimit
             let needsRestart = sizingChanged || draft.adaptive != adaptive
                 || (bandwidthChanged && !sameBandwidth)
-            if needsRestart, !reconnect(active, preferences: value, forceStandard: !draft.adaptive) { return false }
+            if needsRestart, !adaptive, !draft.adaptive, !sizingChanged, bandwidthChanged,
+               active.standardGeometry?.scale == 0.5, draft.bandwidth == .full,
+               active.updateStandardScale(constrained: false, locked: lockIndicated) {
+                active.configuration.highPerformanceBandwidth = .full
+                mediaStatus.resolved = .full
+            } else if needsRestart, !reconnect(active, preferences: value, forceStandard: !draft.adaptive) {
+                return false
+            }
             if modesChanged && lockIndicated && value.performanceMode == .autoHighPerformance {
                 recovery.fellBackForLock()
             }
@@ -474,6 +517,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             return false
         }
         guard let endpoint else { return false }
+        pendingSilence = nil
         udp.retry(endpoint)
         return reconnect(active, preferences: preferences, forceStandard: false)
     }
@@ -506,7 +550,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         let resolved = preferences.bandwidthPreference == .auto && active?.configuration.fullBandwidthPixelLimit != nil
             ? activeBandwidth ?? mediaStatus.resolved : mediaStatus.resolved
         let status = MediaStatus(requested: preferences.bandwidthPreference, resolved: resolved,
-                                 active: activeBandwidth)
+                                 active: activeBandwidth, udpUnreachable: preferences.performanceMode == .autoHighPerformance
+                                    && endpoint.map { udp.blocked($0, path: routes.path()) } == true)
         if status != mediaStatus { mediaStatus = status }
     }
 
@@ -592,6 +637,8 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func setCanvasActive(_ active: Bool) {
         guard canvasActive != active else { return }
+        uninterruptedProbe = false
+        pendingSilence = nil
         canvasActive = active
         reconcileAudio()
         reconcileClipboard()
@@ -649,7 +696,9 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func scheduleDisplayCheck(_ active: VNCSession, force: Bool = false) {
         guard canvasActive, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true else { return }
-        let target = displaySizingMode == .matchClient && supportsResize(active) ? viewportTarget : nil
+        guard !active.changingStandardScale else { return }
+        let target = displaySizingMode == .matchClient && supportsResize(active)
+            && active.standardGeometry?.scale != 0.5 ? viewportTarget : nil
         // A negative LoginWindow report permits negotiated display sizing
         // only. It never authorizes password entry or clears a visual lock.
         // Command 29 can therefore precede the first large physical frame.
@@ -660,7 +709,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             active.updateRemoteDisplaySize(target)
         }
         guard let picture = active.transportPicture else { return }
-        guard force || lockIndicated || recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
+        guard force || pendingSilence != nil || lockIndicated || recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
         let check = DisplayCheck(target: target, reportedLock: active.reportsLoginWindow, picture: picture,
                                  prompted: active.loginPasswordPromptPending)
         guard force || check != lastCheck else { return }
@@ -707,6 +756,14 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func applyDesktopConfirmation(_ active: VNCSession) {
         guard canvasActive, session === active, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true, active.transportPicture != nil else { return }
+        if let candidate = pendingSilence, isInputReady {
+            pendingSilence = nil
+            if allowsSavedPasswordEntry, !lockIndicated, !lockSignal.isLocked, !active.loginPasswordPromptPending,
+               candidate.endpoint == endpoint, candidate.path == routes.path(),
+               active.configuration.videoQualityMode == .standard, active.transportPicture == .standard {
+                udp.mark(candidate.endpoint, path: candidate.path)
+            }
+        }
         evidence.confirmedDesktop()
         lockIndicated = false
         reconcileAudio()
@@ -714,6 +771,10 @@ final class RootshellSessionClient: RemoteSessionClient {
         if let endpoint, !udp.blocked(endpoint, path: routes.path()),
            performanceMode == .autoHighPerformance && recovery.takeUnlockUpgrade(),
            reconnect(active, preferences: preferences, forceStandard: false) { return }
+        if displaySizingMode == .matchClient, supportsResize(active), active.standardGeometry?.scale == 0.5 {
+            _ = reconnect(active, preferences: preferences, forceStandard: true)
+            return
+        }
         if displaySizingMode == .matchClient, supportsResize(active),
            let target = viewportTarget {
             approvedTarget = target
@@ -731,7 +792,9 @@ final class RootshellSessionClient: RemoteSessionClient {
         try Task.checkCancellation()
         guard connectionID == generation else { throw CancellationError() }
         retiring = nil
+        uninterruptedProbe = uninterruptedProbe && canvasActive && dialPath == routes.path()
         dialPath = routes.path()
+        pendingSilence = nil
         udp.begin(endpoint, path: dialPath)
         let plan = plan(preferences, forceStandard: lockIndicated, endpoint: endpoint)
         mediaStatus.resolved = plan.bandwidth
@@ -759,6 +822,12 @@ final class RootshellSessionClient: RemoteSessionClient {
         session.onServerClipboardContent = { [weak self, weak session] content in
             guard let self, let session, self.session === session else { return }
             self.clipboard.receiveUntagged(content)
+        }
+        session.willChangeStandardScale = { [weak self, weak session] in
+            guard let self, let session, self.session === session else { return }
+            self.releaseInput(session)
+            self.invalidateTransport()
+            self.mediaDeadline = nil
         }
         session.willReconnect = { [weak self, weak session] in
             if let self, let session, self.session === session {
@@ -856,6 +925,7 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func disconnect() {
         retireSession(terminal: .disconnected, reason: .user)
+        pendingSilence = nil
         evidence = LockEvidence()
         lockIndicated = false
         recovery = SessionRecovery()

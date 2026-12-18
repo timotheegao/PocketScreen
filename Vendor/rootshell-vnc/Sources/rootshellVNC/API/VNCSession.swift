@@ -206,13 +206,15 @@ struct StandardInitialFramePresentationTracker {
     private(set) var uncoveredRegions: [CGRect] = []
     private var detectedDCTBootstrap = false
     private var completedInitialFrame = false
+    private var requiresDCTBase = false
     private var trackedSize: CGSize = .zero
 
     var suppressesPresentation: Bool {
         detectedDCTBootstrap && !completedInitialFrame
     }
 
-    mutating func reset() {
+    mutating func reset(requiresDCTBase: Bool = false) {
+        self.requiresDCTBase = requiresDCTBase
         uncoveredRegions.removeAll(keepingCapacity: true)
         detectedDCTBootstrap = false
         completedInitialFrame = false
@@ -252,7 +254,7 @@ struct StandardInitialFramePresentationTracker {
             return type == 0 || type == 1 || type == 2
         }
         if !detectedDCTBootstrap {
-            guard containsDCTBootstrap else { return true }
+            guard containsDCTBootstrap || requiresDCTBase else { return true }
             detectedDCTBootstrap = true
             trackedSize = size
             uncoveredRegions = [CGRect(origin: .zero, size: size)]
@@ -269,7 +271,7 @@ struct StandardInitialFramePresentationTracker {
             } else {
                 switch rect.encoding {
                 case .raw, .zlib, .zrle, .tight:
-                    establishesPixels = true
+                    establishesPixels = !requiresDCTBase
                 default:
                     establishesPixels = false
                 }
@@ -286,7 +288,7 @@ struct StandardInitialFramePresentationTracker {
         }
 
         if uncoveredRegions.isEmpty
-            || coversAnnouncedDisplays(displayRegions) {
+            || (!requiresDCTBase && coversAnnouncedDisplays(displayRegions)) {
             completedInitialFrame = true
         }
         return completedInitialFrame
@@ -736,6 +738,7 @@ public final class VNCSession {
     /// earlier connection must not satisfy a replacement transport's readiness.
     public enum PicturePath: Equatable, Sendable { case standard, video }
     public private(set) var transportPicture: PicturePath?
+    @ObservationIgnored private var lastMediaSurface: (UInt64, Int, Int)?
     public private(set) var activeVideoBandwidth: AppleMediaBandwidthProfile?
     public private(set) var reportsLoginWindow: Bool?
     public private(set) var supportsExtendedDesktopSize = false
@@ -893,6 +896,102 @@ public final class VNCSession {
     /// (or sent an explicit empty one) — callers fall back to the default.
     public private(set) var remoteCursor: RemoteCursor?
     public private(set) var remoteCursorPosition: CGPoint?
+
+    public struct StandardGeometry: Equatable, Sendable {
+        public let desktopWidth, desktopHeight: Int
+        public let transportWidth, transportHeight: Int
+        public let scale: CGFloat
+        public let generation: UInt64
+    }
+
+    public private(set) var standardGeometry: StandardGeometry?
+    public private(set) var changingStandardScale = false
+    @ObservationIgnored public var willChangeStandardScale: (() -> Void)?
+    @ObservationIgnored private var scaleAttempt: Task<Void, Never>?
+    private var pendingScale: StandardGeometry?
+    private var confirmedScaleGeneration: UInt64?
+    private var scaleSequence: UInt64 = 0
+    private var scalingDisabled = false
+
+    /// Only a physical, unshifted single-screen layout can use this path.
+    /// A locked Match Window remains physical until desktop confirmation.
+    @discardableResult
+    public func updateStandardScale(constrained: Bool, locked: Bool) -> Bool {
+        guard !scalingDisabled, !changingStandardScale, let transport = transportSession,
+              configuration.videoQualityMode == .standard, configuration.displayCount == 1,
+              configuration.displayMode == .oneDisplay,
+              configuration.displaySizingMode == .remoteDisplay || locked || standardGeometry?.scale == 0.5,
+              remoteDisplayRegions.count == 1, let screen = remoteDisplayRegions.first,
+              screen.origin == .zero, screen.width * screen.height > 2_500_000,
+              (standardGeometry?.scale == 0.5) != constrained,
+              !constrained || (Int(screen.width) == framebufferWidth && Int(screen.height) == framebufferHeight),
+              Int(screen.width).isMultiple(of: 2), Int(screen.height).isMultiple(of: 2) else { return false }
+        beginScaling(transport, desktop: screen.size, half: constrained)
+        return true
+    }
+
+    private func beginScaling(_ transport: TransportSession, desktop: CGSize, half: Bool) {
+        scaleAttempt?.cancel()
+        willChangeStandardScale?()
+        scaleSequence &+= 1
+        let scale: CGFloat = half ? 0.5 : 1
+        let geometry = StandardGeometry(
+            desktopWidth: Int(desktop.width), desktopHeight: Int(desktop.height),
+            transportWidth: Int(desktop.width * scale), transportHeight: Int(desktop.height * scale),
+            scale: scale, generation: scaleSequence)
+        pendingScale = geometry
+        confirmedScaleGeneration = nil
+        changingStandardScale = true
+        remoteCursorPosition = nil
+        scaleAttempt = Task { [weak self, weak transport] in
+            guard let self, let transport else { return }
+            await self.flushPendingInput()
+            guard self.transportSession === transport, self.pendingScale == geometry, !Task.isCancelled else { return }
+            if half, !(await transport.canScaleStandard()) {
+                guard self.pendingScale == geometry else { return }
+                self.scalingDisabled = true
+                self.resetScale()
+                return
+            }
+            guard self.transportSession === transport, self.pendingScale == geometry, !Task.isCancelled else { return }
+            do {
+                try await transport.setStandardScale(
+                    half: half, width: UInt16(geometry.transportWidth), height: UInt16(geometry.transportHeight),
+                    profile: self.configuration.highPerformanceBandwidth
+                ) { [weak self, weak transport] in
+                    Task { @MainActor in
+                        guard let self, let transport, self.transportSession === transport,
+                              self.scaleSequence == geometry.generation else { return }
+                        self.recoverScale(transport, geometry)
+                    }
+                }
+                try await Task.sleep(for: .seconds(8))
+            } catch is CancellationError { return }
+            catch {}
+            guard self.transportSession === transport, self.pendingScale == geometry else { return }
+            self.recoverScale(transport, geometry)
+        }
+    }
+
+    private func recoverScale(_ transport: TransportSession, _ geometry: StandardGeometry) {
+        scalingDisabled = true
+        if geometry.scale == 0.5 {
+            beginScaling(transport, desktop: CGSize(width: geometry.desktopWidth, height: geometry.desktopHeight),
+                         half: false)
+        } else {
+            // A new encrypted Standard transport has native dimensions by default.
+            _ = reconnect(with: configuration)
+        }
+    }
+
+    private func resetScale() {
+        scaleAttempt?.cancel()
+        scaleAttempt = nil
+        pendingScale = nil
+        changingStandardScale = false
+        standardGeometry = nil
+        scaleSequence &+= 1
+    }
     /// Distinguishes a pointer the server has not described yet from one
     /// it deliberately hid; `remoteCursor` is nil in both cases.
     public private(set) var remoteCursorPresence: RemoteCursorPresence = .undescribed
@@ -1409,8 +1508,19 @@ public final class VNCSession {
             })
         videoBandRenderer.onFrameCommitted = {
             [weak self] pixelBuffer, streamGeneration in
-            if self?.transportPicture != .video { self?.transportPicture = .video }
-            self?.considerAppleLoginVisionFrame(
+            guard let self else { return }
+            // A Command 29 replacement keeps the last picture visible. Its first
+            // committed surface still belongs to a new diagnostic generation.
+            let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+            let surface = (streamGeneration, width, height)
+            let first = self.transportPicture != .video
+            if first { self.transportPicture = .video }
+            if first || self.lastMediaSurface.map({ $0 != surface }) != false,
+               let transport = self.transportSession, let generation = self.videoStreamManager?.currentMediaGeneration {
+                self.lastMediaSurface = surface
+                Task { await transport.noteMediaPicture(width: width, height: height, generation: generation) }
+            }
+            self.considerAppleLoginVisionFrame(
                 .pixelBuffer(pixelBuffer),
                 source: "High Performance full frame",
                 highPerformanceGeneration: streamGeneration)
@@ -1614,6 +1724,7 @@ public final class VNCSession {
 
         // Close the transport
         retire(transportSession)
+        resetScale()
         transportSession = nil
         activeCredentials = nil
         resetAppleLoginPromptState()
@@ -2393,6 +2504,15 @@ public final class VNCSession {
         case .appleDisplayLayout(let displays):
             noteAppleServerProtocolObserved()
             await updateRemoteDisplayRegions(displays)
+            if transportSession === transport, configuration.videoQualityMode == .standard {
+                if let current = pendingScale ?? standardGeometry, current.scale == 0.5,
+                   displays.count != 1 || displays.first?.originX != 0 || displays.first?.originY != 0 {
+                    scalingDisabled = true
+                    _ = reconnect(with: configuration)
+                } else if configuration.highPerformanceBandwidth == .constrained {
+                    updateStandardScale(constrained: true, locked: reportsLoginWindow == true || loginPasswordPromptPending)
+                }
+            }
 
         case .appleRemoteSessionState(let state):
             noteAppleServerProtocolObserved()
@@ -2641,6 +2761,9 @@ public final class VNCSession {
     /// Selected framebuffer rectangle in the server's normalized desktop
     /// coordinates. Nil means the server has not described its monitor layout.
     public var presentedFramebufferRegion: CGRect? {
+        if let geometry = standardGeometry, geometry.scale == 0.5 {
+            return CGRect(x: 0, y: 0, width: geometry.transportWidth, height: geometry.transportHeight)
+        }
         // Match Client replaces the physical monitor topology with equal-sized
         // virtual displays. DisplayInfo from the pre-reconfiguration desktop
         // can remain in flight, so its rectangles are not authoritative here.
@@ -2760,12 +2883,18 @@ public final class VNCSession {
         let presentationGeneration = framebufferPresentationGeneration
         let displaySuspended = suspendsDisplayPresentation
             || VNCPresentationPolicy.isPresentationProhibited()
+        let confirming = pendingScale.flatMap { geometry in
+            guard let announcedResize, Int(announcedResize.width) == geometry.transportWidth,
+                  Int(announcedResize.height) == geometry.transportHeight else { return nil as UInt64? }
+            return geometry.generation
+        }
         let outcome = await standardPipeline.processAsyncStreamBatch(
             renderRects,
             generation: presentationGeneration,
             renderer: renderer,
             transport: transport,
-            displaySuspended: displaySuspended)
+            displaySuspended: displaySuspended,
+            requiresDCTBase: confirming != nil)
 
         // The old renderer must finish its serial codec work, but a transport
         // replacement while it ran retires every observable result from it.
@@ -2775,6 +2904,9 @@ public final class VNCSession {
             return false
         }
 
+        if !outcome.issues.isEmpty, let current = pendingScale ?? standardGeometry {
+            recoverScale(transport, current)
+        }
         if let slowLog = outcome.slowRenderDiagnostic {
             logger.info("\(slowLog)")
         }
@@ -2788,6 +2920,9 @@ public final class VNCSession {
                 height: height,
                 resizeExistingRenderer: false)
         }
+        if let confirming, pendingScale?.generation == confirming {
+            confirmedScaleGeneration = confirming
+        }
         // Delivery-time recheck: drain through the exact same coalescing
         // handoff slot as direct deliveries so path switches always present
         // only the newest frame in strict decode order.
@@ -2798,7 +2933,7 @@ public final class VNCSession {
         } else if outcome.shouldScheduleTrailing, !presentationBlocked {
             scheduleTrailingSnapshot(interval: outcome.trailingDelayNanoseconds)
         }
-        if let position = outcome.cursorPosition { remoteCursorPosition = position }
+        if !changingStandardScale, confirming == nil, let position = outcome.cursorPosition { remoteCursorPosition = position }
         applyCursorUpdate(outcome.cursorUpdate)
         return true
     }
@@ -3156,6 +3291,7 @@ public final class VNCSession {
         }
         invalidateInputQueue()
         fileTransfers.transportDidEnd()
+        resetScale()
         transportSession = nil
         invalidateStandardFramebufferPresentation()
         if clearCredentials {
@@ -3848,12 +3984,16 @@ public final class VNCSession {
     public private(set) var receivedGreetingOnFailedDial = false
 
     /// Only present during a negotiated, silent UDP startup on live TCP.
+    public func mediaWillEnd(_ reason: MediaUDPEnd) {
+        transportSession?.mediaWillEnd(reason)
+    }
+
     public func silentUDPProbeStart() async -> ContinuousClock.Instant? {
         await silentUDPProbe()?.start
     }
 
     /// Include the negotiated route so the viewer can budget for relay latency.
-    public func silentUDPProbe() async -> (start: ContinuousClock.Instant, isTailscale: Bool)? {
+    public func silentUDPProbe() async -> (start: ContinuousClock.Instant, isTailscale: Bool, cleanDualProbe: Bool)? {
         guard let transportSession else { return nil }
         let probe = await transportSession.silentUDPProbe
         return self.transportSession === transportSession ? probe : nil
@@ -4226,6 +4366,9 @@ public final class VNCSession {
         guard transportSession === effects.transport,
               framebufferPresentationGeneration == effects.generation,
               self.renderer === effects.renderer else { return }
+        if !effects.issues.isEmpty, let current = pendingScale ?? standardGeometry {
+            recoverScale(effects.transport, current)
+        }
         if let slowLog = effects.slowRenderDiagnostic {
             logger.info("\(slowLog)")
         }
@@ -4239,7 +4382,7 @@ public final class VNCSession {
                 height: height,
                 resizeExistingRenderer: false)
         }
-        if let position = effects.cursorPosition { remoteCursorPosition = position }
+        if !changingStandardScale, let position = effects.cursorPosition { remoteCursorPosition = position }
         applyCursorUpdate(effects.cursorUpdate)
     }
 
@@ -4247,6 +4390,24 @@ public final class VNCSession {
         _ surface: FramebufferPresentationSurface,
         source: String
     ) {
+        if let target = pendingScale {
+            guard confirmedScaleGeneration == target.generation,
+                  target.transportWidth == surface.width, target.transportHeight == surface.height,
+                  framebufferWidth == surface.width, framebufferHeight == surface.height else {
+                standardPipeline.releaseDrainingSurface(allowRetry: false)
+                return
+            }
+            scaleAttempt?.cancel()
+            scaleAttempt = nil
+            standardGeometry = target
+            pendingScale = nil
+            remoteCursorPosition = nil
+            changingStandardScale = false
+        }
+        if let transport = transportSession, configuration.highPerformanceBandwidth == .constrained {
+            let now = DispatchTime.now().uptimeNanoseconds
+            Task { await transport.standardPresented(at: now) }
+        }
         standardFramebufferRenderer.present(
             surface,
             cropRegion: presentedFramebufferRegion)

@@ -148,6 +148,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         self.onInteraction = onInteraction
         if motion.generation != generation {
             suspendInput(send: false)
+            prediction = CursorPrediction()
             motion.setGeneration(generation)
         } else if self.mode != mode || (self.allowsInput && !allowsInput) {
             suspendInput()
@@ -188,6 +189,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             CATransaction.commit()
             geometryChanged = true
         }
+        viewportTransform.pixelStep = client.presentation.scale
         if viewportTransform.framebuffer != size {
             let old = viewportTransform.framebuffer
             if old.width > 0, old.height > 0 {
@@ -576,7 +578,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             inputLink?.requiresContinuousUpdates = true
         } else {
             flushMotion()
-            prediction.sent(pointer, at: CACurrentMediaTime())
+            prediction.sent(client.presentation.echo(pointer), at: CACurrentMediaTime())
             client.pointer(pointer, mask: mask)
         }
     }
@@ -590,7 +592,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         }
         guard ready else { return }
         if let pendingPointer {
-            prediction.sent(pendingPointer.point, at: CACurrentMediaTime())
+            prediction.sent(client.presentation.echo(pendingPointer.point), at: CACurrentMediaTime())
             client.pointer(pendingPointer.point, mask: pendingPointer.mask)
         }
         if let pendingScroll {

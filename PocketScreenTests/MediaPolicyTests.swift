@@ -102,3 +102,69 @@ extension MediaPolicyTests {
         #expect(!config.effectiveEncodings.contains(.unknown(-23)))
     }
 }
+
+extension MediaPolicyTests {
+    @Test func constrainedVideoTargetsNeverExceedBaselineOrBudget() throws {
+        for pad in [true, false] {
+            for size in [CGSize(width: 402, height: 860), CGSize(width: 860, height: 402),
+                         CGSize(width: 1376, height: 960), CGSize(width: 1920, height: 1080),
+                         CGSize(width: 640, height: 480)] {
+                let full = try #require(MatchClientViewport.target(for: size, isPad: pad))
+                let video = try #require(MatchClientViewport.target(for: size, isPad: pad, constrainedVideo: true))
+                #expect(video.pixelWidth <= full.pixelWidth && video.pixelHeight <= full.pixelHeight)
+                #expect(Int(video.pixelWidth) * Int(video.pixelHeight) <= (pad ? 3_700_000 : 2_000_000))
+                #expect(video.pixelWidth % 16 == 0 && video.pixelHeight % 16 == 0)
+                let aspect = CGFloat(video.pixelWidth) / CGFloat(video.pixelHeight)
+                #expect(abs(aspect * size.height / size.width - 1) < 0.025)
+                #expect(full.pointWidth * 2 == full.pixelWidth)
+            }
+        }
+    }
+
+    @Test func standardCadenceNeedsBothInputAndTimelyPresentation() {
+        var policy = StandardCadence()
+        var now: UInt64 = 0
+        func sample(age: UInt64 = 12_000_000, stalled: Bool = false) {
+            policy.input(now)
+            policy.picture(bytes: 4096, age: age)
+            _ = policy.evaluate(now, stalled: stalled)
+            now += 50_000_000
+        }
+        for _ in 0..<24 { sample() }
+        #expect(policy.interval == 60)
+        sample()
+        #expect(policy.interval == 33)
+        for _ in 0..<24 { sample() }
+        #expect(policy.interval == 20)
+        sample(stalled: true)
+        #expect(policy.interval == 60)
+        for _ in 0..<24 { sample() }
+        #expect(policy.interval == 33)
+        sample(age: 120_000_000)
+        #expect(policy.interval == 60)
+        for _ in 0..<24 { sample() }
+        #expect(policy.interval == 33)
+        let idle = policy.evaluate(now + 400_000_000, stalled: false)
+        #expect(idle)
+        #expect(policy.interval == 60)
+    }
+
+    @Test func socketErrorsAndSingleStreamActivityExcludeSilence() {
+        var slot = MediaUDPSlot()
+        #expect(!slot.cleanProbe)
+        slot.bound = true
+        slot.firstSendErrno = 0
+        #expect(slot.cleanProbe)
+        slot.companionFamily = 6
+        #expect(!slot.cleanProbe)
+        slot.companionBound = true
+        slot.sendErrors = 1
+        #expect(!slot.cleanProbe)
+        slot.sendErrors = 0
+        slot.firstSendErrno = 50
+        #expect(!slot.cleanProbe)
+        slot.firstSendErrno = 0
+        slot.sources["v6-loop"]?.raw += 1
+        #expect(!slot.cleanProbe)
+    }
+}

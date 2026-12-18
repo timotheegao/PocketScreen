@@ -309,10 +309,15 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
         generation: UInt64,
         renderer: FramebufferRenderer,
         transport: TransportSession,
-        displaySuspended: Bool
+        displaySuspended: Bool,
+        requiresDCTBase: Bool
     ) async -> AsyncStreamBatchOutcome {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
+                if requiresDCTBase {
+                    initialFrameTracker.reset(requiresDCTBase: true)
+                    hasPresentablePixels = false
+                }
                 continuation.resume(returning: runAsyncStreamBatchOnQueue(
                     rects,
                     generation: generation,
@@ -489,7 +494,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
 
         let carriesPixels = StandardFramebufferPresentationPolicy
             .carriesFramebufferPixels(rects)
-        let initialAllowed = initialFrameTracker.ingest(
+        let initialAllowed = result.issues.isEmpty && initialFrameTracker.ingest(
             rects,
             framebufferWidth: effectiveWidth,
             framebufferHeight: effectiveHeight,
@@ -610,7 +615,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
 
         let carriesPixels = StandardFramebufferPresentationPolicy
             .carriesFramebufferPixels(rects)
-        let initialAllowed = initialFrameTracker.ingest(
+        let initialAllowed = result.issues.isEmpty && initialFrameTracker.ingest(
             rects,
             framebufferWidth: effectiveWidth,
             framebufferHeight: effectiveHeight,

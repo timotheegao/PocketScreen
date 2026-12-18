@@ -346,6 +346,9 @@ struct RemoteDesktopScreen: View {
 
     private var modeTitle: String {
         if isSwitching { return String(localized: "Switching") }
+        if client.mediaStatus.udpUnreachable && client.presentation.path == .standard {
+            return String(localized: "Standard · No media")
+        }
         return client.presentation.path?.capsuleTitle ?? String(localized: "Waiting for Screen")
     }
 

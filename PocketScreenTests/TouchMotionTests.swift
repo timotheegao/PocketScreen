@@ -268,3 +268,29 @@ extension TouchMotionTests {
         #expect(!cursor.awaitingCorrection)
     }
 }
+
+extension TouchMotionTests {
+    @Test func delayedHalfScaleEchoAfter120HzBurst() {
+        let canvas = CanvasPresentation(path: .standard, region: CGRect(x: 0, y: 0, width: 2560, height: 1440), scale: 0.5)
+        var prediction = CursorPrediction()
+        for tick in 0..<360 {
+            let time = Double(tick) / 120
+            let point = CGPoint(x: CGFloat(tick) + 0.5, y: 70.4)
+            prediction.sent(canvas.echo(point), at: time)
+            if tick >= 96 {
+                prediction.receive(CGPoint(x: tick - 96, y: 70), at: time)
+                #expect(!prediction.awaitingCorrection)
+            }
+        }
+        #expect((0.90...1).contains(prediction.echoWindow))
+        let warp = CGPoint(x: 2500, y: 456)
+        prediction.receive(warp, at: 3.01)
+        let early = prediction.takeCorrection(at: 3.05)
+        #expect(early == nil)
+        let corrected = prediction.takeCorrection(at: 3.12)
+        #expect(corrected == warp)
+        prediction = .init()
+        prediction.receive(CGPoint(x: 359, y: 70), at: 3.13)
+        #expect(prediction.awaitingCorrection)
+    }
+}

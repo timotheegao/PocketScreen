@@ -305,7 +305,10 @@ struct ScrollMotion {
 struct CursorPrediction {
     private static let quietInterval = 0.100
     private var lastLocal = -TimeInterval.infinity
-    private var sent: [(pixel: CGPoint, time: TimeInterval)] = []
+    private var history = [(pixel: CGPoint, time: TimeInterval)?](repeating: nil, count: 192)
+    private var next = 0
+    private var samples = [TimeInterval]()
+    private(set) var echoWindow: TimeInterval = 1
     private var pending: CGPoint?
 
     var awaitingCorrection: Bool { pending != nil }
@@ -317,12 +320,28 @@ struct CursorPrediction {
 
     mutating func sent(_ point: CGPoint, at time: TimeInterval) {
         moved(at: time)
-        if sent.count >= 48 { sent.removeFirst(16) }
-        sent.append((CGPoint(x: floor(point.x), y: floor(point.y)), time))
+        history[next] = (point, time)
+        next = (next + 1) % history.count
     }
 
     mutating func receive(_ point: CGPoint, at time: TimeInterval) {
-        pending = sent.contains { time - $0.time < 0.35 && $0.pixel == point } ? nil : point
+        for offset in 1...history.count {
+            guard let sent = history[(next + history.count - offset) % history.count] else { break }
+            let latency = time - sent.time
+            if latency > 1 { break }
+            guard sent.pixel == point, latency >= 0 else { continue }
+            samples.append(latency)
+            if samples.count > 32 { samples.removeFirst() }
+            // Learn from late matches up to the hard cap, including a path
+            // change that suddenly exceeds the previously measured window.
+            if samples.count >= 8 {
+                let sorted = samples.sorted()
+                echoWindow = min(1, max(0.35, sorted[Int(Double(sorted.count - 1) * 0.95)] + 0.12))
+            }
+            if latency <= echoWindow { pending = nil; return }
+            break
+        }
+        pending = point
     }
 
     mutating func takeCorrection(at time: TimeInterval) -> CGPoint? {

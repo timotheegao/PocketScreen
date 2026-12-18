@@ -1,6 +1,7 @@
 import CoreGraphics
 
 struct ViewportTransform: Equatable {
+    var pixelStep: CGFloat = 1
     var viewport: CGSize { didSet { clampPan() } }
     var framebuffer: CGSize {
         didSet {
@@ -64,8 +65,8 @@ struct ViewportTransform: Equatable {
     }
 
     func clampedPixel(_ pixel: CGPoint) -> CGPoint {
-        CGPoint(x: min(max(0, pixel.x), max(0, framebuffer.width - 1)),
-                y: min(max(0, pixel.y), max(0, framebuffer.height - 1)))
+        CGPoint(x: min(max(0, pixel.x), max(0, framebuffer.width - pixelStep)),
+                y: min(max(0, pixel.y), max(0, framebuffer.height - pixelStep)))
     }
 
     mutating func resize(to size: CGSize, unoccluded: CGSize? = nil) {

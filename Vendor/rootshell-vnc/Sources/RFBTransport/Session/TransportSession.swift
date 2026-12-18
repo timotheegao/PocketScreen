@@ -513,8 +513,82 @@ public actor TransportSession {
     /// Classic type-3 request-driven RFB and DCT bootstrap remain at 1 credit.
     private var framebufferCreditWaiter: CheckedContinuation<Void, Never>?
     private let maxUnacknowledgedUpdates = 1
-    private var constrainedFramebuffer: Bool { appleMediaBandwidthProfile == .constrained }
-    private var standardInterval: Int32 { constrainedFramebuffer ? 60 : 20 }
+    private var standardBandwidth: AppleMediaBandwidthProfile?
+    private var constrainedFramebuffer: Bool { (standardBandwidth ?? appleMediaBandwidthProfile) == .constrained }
+    private var standardInterval: Int32 { constrainedFramebuffer ? cadence.interval : 20 }
+    private var cadence = StandardCadence()
+    private var cadenceTask: Task<Void, Never>?
+    private var pendingPresentation: (first: UInt64, bytes: Int)?
+    private var scalingTarget: (width: UInt16, height: UInt16)?
+    private var scaledDesktop = false
+    private var scaleFailure: (@Sendable () -> Void)?
+    private var scaleEligibleLayout = false
+
+    package func canScaleStandard() -> Bool {
+        !requestAppleMediaStream && !acceptedAppleMediaStream && standardStreamChannel != nil
+            && stateMachine.negotiatedVersion == .apple && appleDCTRequested && requestedDisplayCount == 1
+            && scaleEligibleLayout && !sentAppleVirtualDisplay && !virtualDisplayReleaseRequested
+    }
+
+    package func setStandardScale(half: Bool, width: UInt16, height: UInt16,
+                                  profile: AppleMediaBandwidthProfile,
+                                  failure: @escaping @Sendable () -> Void) async throws {
+        guard !requestAppleMediaStream, standardStreamChannel != nil,
+              stateMachine.negotiatedVersion == .apple, !isDisconnecting,
+              !half || (canScaleStandard() && profile == .constrained) else {
+            throw VNCProtocolError.protocolViolation("Server scaling unavailable")
+        }
+        scaleFailure = failure
+        scalingTarget = (width, height)
+        scaledDesktop = half
+        standardBandwidth = profile
+        cadence = StandardCadence()
+        pendingPresentation = nil
+        awaitingAppleDCTBootstrap = false
+        pendingAppleDCTAutoUpdateActivation = false
+        pendingAppleDCTInitialFullFrameRequest = false
+        // The first request following Type 8 already uses transport pixels.
+        // Confirmation renews Type 9 only, never another reference request.
+        let seed = ClientMessage.framebufferUpdateRequest(
+            incremental: false, x: 0, y: 0, width: width, height: height)
+        try await sendClientPayload(MessageWriter.writeAppleServerScaling(half: half))
+        try await sendClientPayload(seed.serialize())
+    }
+
+    private func noteStandardInteraction() {
+        guard !requestAppleMediaStream, appleAutoUpdateActive, constrainedFramebuffer, scalingTarget == nil else { return }
+        cadence.input(DispatchTime.now().uptimeNanoseconds)
+        guard cadenceTask == nil else { return }
+        cadenceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, await self.updateCadence() else { return }
+            }
+        }
+    }
+
+    package func standardPresented(at now: UInt64) {
+        guard let pending = pendingPresentation, now >= pending.first else { return }
+        cadence.picture(bytes: pending.bytes, age: now - pending.first)
+        pendingPresentation = nil
+    }
+
+    private func updateCadence(creditWait: Bool = false) async -> Bool {
+        guard appleAutoUpdateActive, !requestAppleMediaStream, constrainedFramebuffer,
+              !isDisconnecting, !virtualDisplayReleaseRequested, scalingTarget == nil else {
+            cadenceTask?.cancel()
+            cadenceTask = nil
+            return false
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let stale = pendingPresentation.map { now &- $0.first > 100_000_000 } ?? false
+        let stalled = creditWait || stale || unacknowledgedUpdates >= 2 || framebufferCreditWaiter != nil
+        let renew = cadence.evaluate(now, stalled: stalled)
+        let idle = cadence.idle(now)
+        if idle { cadenceTask = nil }
+        if renew { try? await sendAppleAutoFrameUpdate() }
+        return !idle
+    }
     private var maxAutoUpdateUnacknowledgedUpdates: Int { constrainedFramebuffer ? 2 : 3 }
     private var maxAutoUpdateUnacknowledgedBytes: Int { constrainedFramebuffer ? 512 * 1024 : 4 * 1024 * 1024 }
     private var peakFramebufferUpdates = 0
@@ -602,11 +676,11 @@ public actor TransportSession {
     // A valid audio packet can end the probe, but video still needs its own NAT mapping.
     private var authenticatedMediaChannels: Set<ObjectIdentifier> = []
 
-    package var silentUDPProbe: (start: ContinuousClock.Instant, isTailscale: Bool)? {
+    package var silentUDPProbe: (start: ContinuousClock.Instant, isTailscale: Bool, cleanDualProbe: Bool)? {
         guard acceptedAppleMediaStream, requestAppleMediaStream, authenticatedMediaChannels.isEmpty,
               handshakeComplete, !isDisconnecting, !terminalDisconnectHandled,
               !udpChannels.isEmpty, let udpProbeStarted else { return nil }
-        return (udpProbeStarted, usesTailscaleMedia)
+        return (udpProbeStarted, usesTailscaleMedia, cleanDualProbe)
     }
     private var drainedAppleMediaControlBytes = 0
     private var appleMediaControlBuffer = Data()
@@ -714,6 +788,58 @@ public actor TransportSession {
     private var appleMediaLastFrameLossFeedback: [UInt32: AppleMediaFrameLossFeedback] = [:]
     private var appleMediaMostRecentFrameLossSSRC: UInt32?
     private var mediaUDP = AppleMediaUDPStatistics()
+    private var streamPorts: [UInt16] = []
+    private var failedSlots: [MediaUDPSlot] = []
+    private let archive = MediaUDPArchive.shared
+    private var archiveGeneration = MediaUDPArchive.shared.next()
+    private var archiveStart = DispatchTime.now().uptimeNanoseconds
+    private var firstPictureMs: UInt64?
+    private var receivedPixels: [Int] = []
+    private var negotiatedPixels: [Int] = []
+    private nonisolated let mediaEnd = Mutex<MediaUDPEnd>(.ended)
+
+    package nonisolated func mediaWillEnd(_ reason: MediaUDPEnd) {
+        mediaEnd.withLock { if $0 == .ended { $0 = reason } }
+    }
+
+    package func noteMediaPicture(width: Int, height: Int, generation: UInt64) {
+        guard generation == appleMediaGenerationTracker.generation, !isDisconnecting else { return }
+        if firstPictureMs == nil {
+            firstPictureMs = (DispatchTime.now().uptimeNanoseconds - archiveStart) / 1_000_000
+        }
+        receivedPixels = [width, height]
+    }
+
+    private func freezeMediaDiagnostics() {
+        let slots = udpChannels.map { channel in
+            var slot = channel.mediaSlot
+            slot.streamIndex = streamPorts.firstIndex { $0 == channel.negotiatedPort }
+            return slot
+        } + failedSlots
+        guard !slots.isEmpty else { return }
+        let record = MediaUDPRecord(
+            generation: archiveGeneration, path: usesTailscaleMedia ? .tailscale : .direct,
+            elapsedMs: (DispatchTime.now().uptimeNanoseconds - archiveStart) / 1_000_000,
+            negotiatedPixels: negotiatedPixels, receivedPixels: receivedPixels,
+            firstPictureMs: firstPictureMs, slots: slots, reason: mediaEnd.withLock { $0 })
+        archive.write(record)
+        failedSlots.removeAll()
+    }
+
+    private func matchesStream(_ index: Int, channel: PosixUDPChannel) -> Bool {
+        guard streamPorts.count > 1 else { return true }
+        return streamPorts.indices.contains(index) && streamPorts[index] == channel.negotiatedPort
+    }
+
+    private var cleanDualProbe: Bool {
+        guard streamPorts.count >= 2, failedSlots.isEmpty, appleMediaAudioFeedbackRoute != nil,
+              !appleMediaFeedbackRoutes.isEmpty, appleMediaGenerationTracker.generation == 1,
+              mediaUDP.srtpRejected == 0, mediaUDP.srtcpRejected == 0, mediaUDP.malformed == 0,
+              !disconnectRequested, !reportedAppleMediaUnavailable, mediaEnd.withLock({ $0 == .ended }) else { return false }
+        return streamPorts.prefix(2).allSatisfy { port in
+            udpChannels.contains { $0.negotiatedPort == port && $0.mediaSlot.cleanProbe }
+        }
+    }
 
     private var mediaUDPSnapshot: AppleMediaUDPStatistics {
         var snapshot = mediaUDP
@@ -729,7 +855,7 @@ public actor TransportSession {
     private var appleMediaExpectsSRTP = false
     /// Media datagrams that arrived before the SRTP keys did (bounded ring),
     /// replayed in order the moment the contexts are configured.
-    private var appleMediaPreKeyDatagrams: [(Data, PosixUDPChannel)] = []
+    private var appleMediaPreKeyDatagrams: [(Data, UDPOrigin?, PosixUDPChannel)] = []
     private var appleKeyframeRequestTask: Task<Void, Never>?
     /// Per-SSRC reception stats for Receiver Reports sent back through the
     /// matching display feedback route.
@@ -1302,6 +1428,7 @@ public actor TransportSession {
     public func sendInputEvents(_ events: [ClientInputEvent]) async throws {
         guard !events.isEmpty else { return }
         for case .pointer(let buttonMask, _, _) in events {
+            noteStandardInteraction()
             pointerButtonMask = buttonMask
         }
         try await sendClientPayload { [self] in
@@ -1320,6 +1447,7 @@ public actor TransportSession {
 
     /// Send a pointer (mouse/touch) event to the server.
     public func sendPointerEvent(buttonMask: UInt8, x: UInt16, y: UInt16) async throws {
+        noteStandardInteraction()
         pointerButtonMask = buttonMask
         try await sendClientPayload { [self] in
             pointerMessage(buttonMask: buttonMask, x: x, y: y)
@@ -1367,6 +1495,7 @@ public actor TransportSession {
     /// extension used by its media connection. Conventional servers retain
     /// ordinary RFB wheel-button events.
     public func sendScrollEvent(_ event: AppleScrollEvent) async throws {
+        noteStandardInteraction()
         if supportsApplePreciseInput {
             var payload = ClientMessage.appleScrollEvent(event).serialize()
             if event.momentumPhase == .none, event.scrollPhase != .none {
@@ -1839,6 +1968,7 @@ public actor TransportSession {
         defer { resumeFramebufferCreditWaiterIfPossible() }
         guard !virtualDisplayReleaseRequested else { return }
 
+        guard scalingTarget == nil else { return }
         if pendingAppleDCTAutoUpdateActivation {
             pendingAppleDCTAutoUpdateActivation = false
             let requestInitialFullFrame = pendingAppleDCTInitialFullFrameRequest
@@ -1990,6 +2120,8 @@ public actor TransportSession {
         terminalDisconnectHandled = true
         readTask?.cancel()
         readTask = nil
+        cadenceTask?.cancel()
+        cadenceTask = nil
         appleAutoUpdateRefreshTask?.cancel()
         appleAutoUpdateRefreshTask = nil
         standardVirtualDisplayTimeoutTask?.cancel()
@@ -2910,6 +3042,8 @@ public actor TransportSession {
         abandonStreamKeyNegotiation(throwing: error)
         await logDisconnectSummary(error, origin: origin)
         readTask?.cancel()
+        cadenceTask?.cancel()
+        cadenceTask = nil
         appleAutoUpdateRefreshTask?.cancel()
         appleAutoUpdateRefreshTask = nil
         absoluteControlActive = false
@@ -3206,6 +3340,11 @@ public actor TransportSession {
                         from: payload,
                         source: "standard RFB 1105")
                     let displayInfos = appleDisplayInfo2Records(payload)
+                    if payload.count >= 22, let display = displayInfos.first {
+                        scaleEligibleLayout = payload[payload.startIndex + 20] == 0
+                            && payload[payload.startIndex + 21] == 1 && displayInfos.count == 1 && display.originX == 0 && display.originY == 0
+                            && UInt64(display.width) * UInt64(display.height) > 2_500_000
+                    }
                     completeAppleDisplayLayout = displayInfos
                     emitAppleDisplayInfoCompatibilityEvents(displayInfos)
                     if await noteStandardVirtualDisplayLayout(displayInfos) {
@@ -3330,6 +3469,16 @@ public actor TransportSession {
             log.debug("Received initial portable framebuffer for adaptive updates")
         }
 
+        if scaledDesktop || scalingTarget != nil || scaleFailure != nil {
+            for (rect, payload) in rectsWithData where rect.encoding == .appleMultiVariantScreenshare
+                && payload.count >= 5 && payload[payload.startIndex + 4] != 2 {
+                if Int(rect.x) + Int(rect.width) > Int(fbWidth) || Int(rect.y) + Int(rect.height) > Int(fbHeight) {
+                    scaleFailure?()
+                    rectsWithData.removeAll()
+                    break
+                }
+            }
+        }
         recordAppleDCTBootstrapCoverage(from: rectsWithData)
 
         // Statistics: message header (type + padding + count) plus one wire
@@ -3351,6 +3500,10 @@ public actor TransportSession {
         }
 
         let now = DispatchTime.now().uptimeNanoseconds
+        if !requestAppleMediaStream, constrainedFramebuffer, appleAutoUpdateActive, updatePayloadBytes > 0,
+           rectsWithData.contains(where: { $0.0.encoding.isFramebufferContent }) {
+            pendingPresentation = (pendingPresentation?.first ?? now, (pendingPresentation?.bytes ?? 0) + updatePayloadBytes)
+        }
         if framebufferRequestSentNanos != 0 {
             let milliseconds = (now &- framebufferRequestSentNanos) / 1_000_000
             if milliseconds >= 100 {
@@ -4484,7 +4637,7 @@ public actor TransportSession {
     }
 
     private func refreshAppleAutoUpdate() async throws {
-        guard appleAutoUpdateActive, !isDisconnecting else { return }
+        guard appleAutoUpdateActive, scalingTarget == nil, !isDisconnecting else { return }
         try await sendAppleAutoFrameUpdate()
     }
 
@@ -4516,6 +4669,10 @@ public actor TransportSession {
         while shouldWaitForFramebufferCredit(incomingBytes: incomingBytes)
                 || (drain && unacknowledgedUpdates > 0 && !virtualDisplayReleaseRequested
                     && !isDisconnecting && !terminalDisconnectHandled) {
+            if cadence.interval < 60 {
+                _ = await updateCadence(creditWait: true)
+                continue
+            }
             await withCheckedContinuation { continuation in
                 precondition(framebufferCreditWaiter == nil)
                 framebufferCreditWaiter = continuation
@@ -4545,6 +4702,21 @@ public actor TransportSession {
             }
         }
 
+        if let target = scalingTarget {
+            guard target.width == width && target.height == height else {
+                scaleFailure?()
+                return
+            }
+            scalingTarget = nil
+            appleAutoUpdateActive = true
+            try await sendAppleAutoFrameUpdate()
+            startAppleAutoUpdateRefreshTask()
+            return
+        }
+        if scaledDesktop && changed {
+            scaleFailure?()
+            return
+        }
         if appleAutoUpdateActive, changed || fullFramebufferRequestPending {
             // Type 9 only reports changes within its new bounds. Seed static
             // pixels and DCT coefficients once, after renewing those bounds.
@@ -6760,6 +6932,8 @@ public actor TransportSession {
             return true
         }
 
+        streamPorts = ports
+        negotiatedPixels = [Int(fbWidth), Int(fbHeight)]
         let bindings = ports.map { AppleMediaUDPBinding(localPort: $0, remotePort: $0) }
         log.debug("Server AVC media type-1 offered UDP ports \(ports); opening symmetric sockets")
         await openAppleMediaUDPOrReportUnavailable(bindings: bindings)
@@ -6809,6 +6983,15 @@ public actor TransportSession {
     private func beginAppleMediaGeneration(
         _ transition: AppleMediaNegotiationGenerationTracker.Transition
     ) {
+        if transition.isReconfiguration {
+            archiveGeneration = archive.next()
+            archiveStart = DispatchTime.now().uptimeNanoseconds
+            receivedPixels = []
+            firstPictureMs = nil
+        }
+        for channel in udpChannels { channel.beginMedia(transition.generation, start: archiveStart) }
+        appleMediaAudioRTCPTask?.cancel()
+        appleMediaAudioRTCPTask = nil
         sentAppleMediaServerConfiguration = false
         sentAppleMediaPostAnswerViewerInfo = false
         sentAppleMediaInitialSetDisplay = false
@@ -7034,6 +7217,7 @@ public actor TransportSession {
         let actualPort: UInt16
         do {
             guard canStartAppleMediaUDP else { throw CancellationError() }
+            channel.beginMedia(appleMediaGenerationTracker.generation, start: archiveStart)
             try await channel.start()
             guard canStartAppleMediaUDP else { throw CancellationError() }
             // Establish the NAT mapping before answering the offer.
@@ -7042,6 +7226,8 @@ public actor TransportSession {
             actualPort = await channel.localPort ?? binding.localPort ?? 0
             guard canStartAppleMediaUDP else { throw CancellationError() }
         } catch {
+            failedSlots.append(channel.mediaSlot)
+            mediaWillEnd(.socketFailure)
             await channel.close()
             throw error
         }
@@ -7063,7 +7249,7 @@ public actor TransportSession {
                     } else {
                         let decryptedBatch = decryptor.decryptBatch(datagrams)
                         await self?.handleAppleMediaDecryptedBatch(
-                            decryptedBatch,
+                            decryptedBatch, origins: datagrams,
                             from: channel)
                     }
                 } catch is CancellationError {
@@ -7120,7 +7306,7 @@ public actor TransportSession {
         let processingStart = DispatchTime.now().uptimeNanoseconds
         for datagram in datagrams {
             handleAppleMediaUDPDatagram(
-                datagram.data,
+                datagram.data, origin: datagram.origin,
                 arrivalNanos: datagram.arrivalNanos,
                 from: channel)
         }
@@ -7137,6 +7323,7 @@ public actor TransportSession {
     /// once per batch to minimize lock/timer churn and actor hold time.
     private func handleAppleMediaDecryptedBatch(
         _ batch: AppleMediaSRTPDecryptor.DecryptedBatch,
+        origins: [PosixUDPDatagram],
         from channel: PosixUDPChannel
     ) {
         let items = batch.items
@@ -7156,8 +7343,10 @@ public actor TransportSession {
             if index > 0 && (index & 63) == 0 {
                 batchClockNanos = DispatchTime.now().uptimeNanoseconds
             }
+            let origin = origins[index].origin
+            guard origin?.generation == appleMediaGenerationTracker.generation else { continue }
             switch item {
-            case .decrypted(let packet, let wire, let ssrc, let context, let arrivalNanos):
+            case .decrypted(let packet, let wire, _, let context, let arrivalNanos):
                 let disposition: AppleMediaSRTPDecryptor.Disposition = generationMatches
                     ? .accept
                     : AppleMediaSRTPDecryptor.disposition(
@@ -7167,13 +7356,8 @@ public actor TransportSession {
                         activeContexts: appleMediaSRTPContexts)
                 switch disposition {
                 case .accept:
-                    if appleMediaFeedbackRouteByRemoteSSRC[ssrc] == nil {
-                        bindAppleMediaFeedbackRouteIfAvailable(
-                            receiveContext: context,
-                            remoteSSRC: ssrc)
-                    }
                     acceptAppleMediaRTPPacket(
-                        packet,
+                        packet, context: context, origin: origin,
                         wireByteCount: wire.count,
                         arrivalNanos: arrivalNanos,
                         processingNanos: batchClockNanos,
@@ -7196,7 +7380,7 @@ public actor TransportSession {
                     }
                     let failuresBefore = mediaUDP.srtpRejected
                     handleAppleMediaUDPDatagram(
-                        wire,
+                        wire, origin: origin,
                         arrivalNanos: arrivalNanos,
                         from: channel)
                     if mediaUDP.srtpRejected == failuresBefore {
@@ -7215,7 +7399,7 @@ public actor TransportSession {
                     releasedBatch.removeAll(keepingCapacity: true)
                 }
                 handleAppleMediaUDPDatagram(
-                    datagram,
+                    datagram, origin: origin,
                     arrivalNanos: arrivalNanos,
                     from: channel)
             }
@@ -7252,6 +7436,7 @@ public actor TransportSession {
     }
 
     private func stopAppleMediaUDP() async {
+        freezeMediaDiagnostics()
         appleMediaRTPReorderFlushTask?.cancel()
         appleMediaRTPReorderFlushTask = nil
         appleMediaRTPReorderScheduledDeadlineNanos = nil
@@ -7417,9 +7602,9 @@ public actor TransportSession {
             let buffered = appleMediaPreKeyDatagrams
             appleMediaPreKeyDatagrams.removeAll()
             log.info("Replaying \(buffered.count) media datagrams buffered before SRTP keys arrived")
-            for (datagram, channel) in buffered {
+            for (datagram, origin, channel) in buffered {
                 handleAppleMediaUDPDatagram(
-                    datagram,
+                    datagram, origin: origin,
                     // Waiting for the control-plane key record is not receiver
                     // congestion. Start arrival accounting when replay begins.
                     arrivalNanos: DispatchTime.now().uptimeNanoseconds,
@@ -7457,7 +7642,7 @@ public actor TransportSession {
             packet,
             senderSSRC: sender) else { return }
         dumpAppleMediaOutgoingRTCPIfRequested(plaintext: packet, protected: protected)
-        try? await channel.send(protected)
+        try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
         log.warning("Sent native no-video-displayed FIR media ssrc=0x\(String(mediaSSRC, radix: 16)) "
             + "feedbackStream=\(route.streamIndex) sequence=\(self.appleMediaFIRSeq)")
     }
@@ -7605,10 +7790,16 @@ public actor TransportSession {
     }
 
     private func handleAppleMediaUDPDatagram(
-        _ datagram: Data,
+        _ datagram: Data, origin: UDPOrigin?,
         arrivalNanos: UInt64,
         from channel: PosixUDPChannel
     ) {
+        guard origin?.generation == appleMediaGenerationTracker.generation else { return }
+        if datagram == Self.appleMediaUDPKeepaliveDatagram, origin?.kind == "direct",
+           ["127.0.0.1", "::1", "localhost"].contains(appleMediaRemoteHost) {
+            channel.countReflection()
+            return
+        }
         dumpAppleMediaUDPDatagramIfRequested(datagram)
 
         // Preserve plaintext debugging only on direct, unencrypted sessions.
@@ -7619,6 +7810,7 @@ public actor TransportSession {
             return
         }
         guard datagram.count >= 12, datagram[datagram.startIndex] >> 6 == 2 else {
+            channel.reject(origin)
             mediaUDP.malformed &+= 1
             return
         }
@@ -7635,12 +7827,12 @@ public actor TransportSession {
             if appleMediaPreKeyDatagrams.count >= 4096 {
                 appleMediaPreKeyDatagrams.removeFirst()
             }
-            appleMediaPreKeyDatagrams.append((datagram, channel))
+            appleMediaPreKeyDatagrams.append((datagram, origin, channel))
             return
         }
 
         if isAppleMediaRTCPPacket(datagram) {
-            handleAppleMediaServerSenderReport(datagram, arrivalNanos: arrivalNanos, from: channel)
+            handleAppleMediaServerSenderReport(datagram, origin: origin, arrivalNanos: arrivalNanos, from: channel)
             return
         }
         guard let ssrc = appleMediaRTPSSRC(datagram) else { return }
@@ -7648,11 +7840,8 @@ public actor TransportSession {
         // Fast path: SSRC already bound to a context.
         if let context = appleMediaSRTPContextBySSRC[ssrc],
            let packet = try? context.unprotect(datagram) {
-            bindAppleMediaFeedbackRouteIfAvailable(
-                receiveContext: context,
-                remoteSSRC: ssrc)
             acceptAppleMediaRTPPacket(
-                packet,
+                packet, context: context, origin: origin,
                 wireByteCount: datagram.count,
                 arrivalNanos: arrivalNanos,
                 from: channel)
@@ -7663,11 +7852,8 @@ public actor TransportSession {
         for context in appleMediaSRTPContexts {
             if let packet = try? context.unprotect(datagram) {
                 appleMediaSRTPContextBySSRC[ssrc] = context
-                bindAppleMediaFeedbackRouteIfAvailable(
-                    receiveContext: context,
-                    remoteSSRC: ssrc)
                 acceptAppleMediaRTPPacket(
-                    packet,
+                    packet, context: context, origin: origin,
                     wireByteCount: datagram.count,
                     arrivalNanos: arrivalNanos,
                     from: channel)
@@ -7675,6 +7861,7 @@ public actor TransportSession {
             }
         }
 
+        channel.reject(origin)
         mediaUDP.srtpRejected &+= 1
         if mediaUDP.srtpRejected & 0xFF == 1 {
             log.warning("Dropped undecryptable media datagram ssrc=0x\(String(ssrc, radix: 16)) "
@@ -7731,7 +7918,7 @@ public actor TransportSession {
     /// Accept one decrypted RTP packet. Video packets pass through the bounded
     /// per-SSRC jitter buffer; non-video media can be delivered immediately.
     private func acceptAppleMediaRTPPacket(
-        _ packet: Data,
+        _ packet: Data, context: AppleSRTPContext, origin: UDPOrigin?,
         wireByteCount: Int,
         arrivalNanos: UInt64,
         processingNanos: UInt64? = nil,
@@ -7739,7 +7926,7 @@ public actor TransportSession {
     ) {
         var ignored: [(data: Data, displayIndex: Int?)] = []
         acceptAppleMediaRTPPacket(
-            packet,
+            packet, context: context, origin: origin,
             wireByteCount: wireByteCount,
             arrivalNanos: arrivalNanos,
             processingNanos: processingNanos,
@@ -7752,7 +7939,7 @@ public actor TransportSession {
     }
 
     private func acceptAppleMediaRTPPacket(
-        _ packet: Data,
+        _ packet: Data, context: AppleSRTPContext, origin: UDPOrigin?,
         wireByteCount: Int,
         arrivalNanos: UInt64,
         processingNanos: UInt64?,
@@ -7760,7 +7947,20 @@ public actor TransportSession {
         releasedBatch: inout [(data: Data, displayIndex: Int?)],
         deferReorderSchedule: Bool
     ) {
-        guard let header = parseAppleMediaRTPHeader(packet) else { return }
+        guard let header = parseAppleMediaRTPHeader(packet), header.ssrc != 0 else {
+            channel.reject(origin)
+            return
+        }
+        let stream = header.payloadType == 100
+            ? appleMediaFeedbackRoutes.first { $0.receiveContext === context }?.streamIndex
+            : (header.payloadType == 101 && appleMediaAudioFeedbackRoute?.receiveContext === context ? 0 : nil)
+        guard let stream, matchesStream(stream, channel: channel) else {
+            channel.reject(origin)
+            return
+        }
+        guard channel.authenticated(origin, ssrc: header.ssrc, index: UInt32(header.sequenceNumber),
+                                    stream: stream, rtp: true) else { return }
+        if stream != 0 { bindAppleMediaFeedbackRouteIfAvailable(receiveContext: context, remoteSSRC: header.ssrc) }
         mediaUDP.srtpAccepted &+= 1
         authenticatedMediaChannels.insert(ObjectIdentifier(channel))
         guard header.payloadType == 100 else {
@@ -8037,7 +8237,7 @@ public actor TransportSession {
             plaintext: app,
             protected: protected)
         do {
-            try await channel.send(protected)
+            try await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
             appleMediaLTRAcknowledgementsSinceDiagnostic += 1
         } catch {
             return
@@ -8063,7 +8263,7 @@ public actor TransportSession {
             packet,
             senderSSRC: sender) else { return }
         dumpAppleMediaOutgoingRTCPIfRequested(plaintext: packet, protected: protected)
-        try? await channel.send(protected)
+        try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
         log.warning("Sent media frame-loss feedback ssrc=0x\(String(mediaSSRC, radix: 16)) "
             + "frameSequence=\(feedback.frameSequenceNumber) "
             + "framePackets=\(feedback.framePacketCount) "
@@ -8147,7 +8347,7 @@ public actor TransportSession {
             packet,
             senderSSRC: sender) else { return }
         dumpAppleMediaOutgoingRTCPIfRequested(plaintext: packet, protected: protected)
-        try? await channel.send(protected)
+        try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
         log.debug("Requested RTP retransmission ssrc=0x\(String(mediaSSRC, radix: 16)) "
             + "missing=\(missingSequences.count) feedbackStream=\(route.streamIndex)")
     }
@@ -8265,7 +8465,7 @@ public actor TransportSession {
     /// Parse the server's SRTCP Sender Report to capture the LSR/DLSR round-trip
     /// timestamp the server needs to estimate RTT.
     private func handleAppleMediaServerSenderReport(
-        _ datagram: Data,
+        _ datagram: Data, origin: UDPOrigin?,
         arrivalNanos: UInt64,
         from channel: PosixUDPChannel
     ) {
@@ -8275,7 +8475,13 @@ public actor TransportSession {
             routes.append(appleMediaAudioFeedbackRoute)
         }
         for route in routes {
-            if let rtcp = try? route.receiveRTCPContext.unprotect(datagram) {
+            if matchesStream(route.streamIndex, channel: channel),
+               let rtcp = try? route.receiveRTCPContext.unprotect(datagram),
+               let report = appleMediaSenderReportTiming(from: rtcp, arrivalNanos: arrivalNanos),
+               report.remoteSSRC != 0 {
+                let index = datagram.suffix(14).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                guard channel.authenticated(origin, ssrc: report.remoteSSRC, index: index & 0x7fff_ffff,
+                                            stream: route.streamIndex, rtp: false) else { return }
                 mediaUDP.srtcpAccepted &+= 1
                 authenticatedMediaChannels.insert(ObjectIdentifier(channel))
                 decoded = rtcp
@@ -8283,6 +8489,7 @@ public actor TransportSession {
             }
         }
         guard let rtcp = decoded else {
+            channel.reject(origin)
             mediaUDP.srtcpRejected &+= 1
             return
         }
@@ -8537,11 +8744,9 @@ public actor TransportSession {
             dumpAppleMediaOutgoingRTCPIfRequested(
                 plaintext: app,
                 protected: protected)
-            // Before RTP identifies the display socket, send each display's
-            // own SRTCP packet on every candidate. Afterwards the authenticated
-            // receive mapping selects one route and one channel.
+            // The authenticated route selects exactly one channel per stream.
             for channel in channels {
-                try? await channel.send(protected)
+                try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
             }
         }
 
@@ -8571,9 +8776,8 @@ public actor TransportSession {
         guard appleMediaAudioRTCPTask == nil else { return }
         appleMediaAudioRTCPTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
                 await self?.sendAppleMediaAudioReceiverReport()
+                try? await Task.sleep(for: .seconds(1))
             }
         }
     }
@@ -8597,7 +8801,7 @@ public actor TransportSession {
         dumpAppleMediaOutgoingRTCPIfRequested(
             plaintext: compound,
             protected: protected)
-        try? await channel.send(protected)
+        try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
     }
 
     private func sendAppleMediaReceiverReport() async {
@@ -8609,7 +8813,7 @@ public actor TransportSession {
                   let protected = try? route.sendRTCPContext.protect(
                     rr,
                     senderSSRC: route.localSSRC) else { continue }
-            try? await channel.send(protected)
+            try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
         }
     }
 
@@ -8635,7 +8839,7 @@ public actor TransportSession {
             dumpAppleMediaOutgoingRTCPIfRequested(
                 plaintext: compound,
                 protected: protected)
-            try? await channel.send(protected)
+            try? await channel.sendFeedback(protected, stream: route.streamIndex, generation: appleMediaGenerationTracker.generation)
             log.debug(
                 "Sent Apple media dependent-tile bootstrap RR+SDES ssrc=0x"
                     + "\(String(mediaSSRC, radix: 16)) feedbackStream="

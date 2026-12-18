@@ -8,6 +8,7 @@ struct MediaStatus: Equatable {
     var requested: BandwidthPreference = .auto
     var resolved: ResolvedBandwidth = .full
     var active: ResolvedBandwidth?
+    var udpUnreachable = false
 }
 
 enum MediaPolicy {
