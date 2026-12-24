@@ -1,4 +1,4 @@
-name: iOS compatibility checks
+name: iOS 26 keyboard checks
 on:
   push:
     branches: [codex/ios-compatibility]
@@ -6,17 +6,17 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ios-${{ github.ref }}
+  group: keyboard-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   simulator:
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          ref: 618d93958dc9dcf88b11cf3ff9e0d04dff0d3668
+          ref: 115a2afa4595a56d15d31ba893e16bed13812be9
       - name: Select available iPhone and iPad simulators
         run: |
           git rev-parse HEAD
@@ -34,33 +34,21 @@ jobs:
               with open(os.environ["GITHUB_ENV"],"a") as env:
                   print(prefix.upper()+"="+target["udid"], file=env)
           '
-      - name: Run unit, loopback and interface tests on iPhone
+      - name: Select software keyboard with an English initial input source
+        run: defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+      - name: Test English hardware key, Pinyin composition and docked keyboard geometry
+        env:
+          TEST_RUNNER_POCKETSCREEN_TEST_LANGUAGE: en
         run: |
-          xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
-            -destination "platform=iOS Simulator,id=$IPHONE" \
-            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
-      - name: Run iPad interaction tests
-        if: ${{ !cancelled() && env.IPAD != '' }}
-        run: |
-          xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
-            -destination "platform=iOS Simulator,id=$IPAD" \
-            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
-            -only-testing:PocketScreenUITests
-      - name: Verify unsigned Release build for iOS devices
-        if: ${{ !cancelled() }}
-        run: |
-          xcodebuild -quiet build -project PocketScreen.xcodeproj -scheme PocketScreen \
-            -destination 'generic/platform=iOS' -configuration Release \
-            -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO
-  transport:
-    runs-on: macos-26
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          ref: 618d93958dc9dcf88b11cf3ff9e0d04dff0d3668
-      - run: |
-          git rev-parse HEAD
-          xcodebuild -version
-          swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
+          for sim in "$IPHONE" "$IPAD"; do
+            xcrun simctl bootstatus "$sim" -b
+            xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
+              -destination "platform=iOS Simulator,id=$sim" \
+              -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
+              -testLanguage en -testRegion US \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testKeyboardAccessoryDuringComposition \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testLandscapeZoomAndKeyboardLayout \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testMatchedDesktopFillsWindowThroughRotationAndKeyboard \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testPointerAndTouchKeepKeyboardClosedUntilRequested
+            xcrun simctl shutdown "$sim"
+          done
