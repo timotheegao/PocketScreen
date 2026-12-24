@@ -34,10 +34,14 @@ struct MacHelpView: View {
         NavigationStack {
             List {
                 Section(String(localized: "Getting Started")) { MacSetupSteps() }
+                Section(String(localized: "Desktop Gestures")) {
+                    tip(String(localized: "Zoom and pan"), detail: String(localized: "Pinch to zoom. Drag with three fingers to move the zoomed view without moving the Mac pointer."))
+                    tip(String(localized: "Scroll and right-click"), detail: String(localized: "Slide two fingers to scroll. Tap with two fingers to right-click."))
+                }
                 Section(String(localized: "Troubleshooting")) {
                     tip(String(localized: "Can’t find your Mac?"), detail: String(localized: "Make sure your Mac is on, Screen Sharing is enabled, and both devices are on the same Wi-Fi."))
                     tip(String(localized: "Can’t connect away from home?"), detail: String(localized: "Open Tailscale on both devices and make sure they’re online on the same Tailscale network."))
-                    tip(String(localized: "Screen sharing feels slow?"), detail: String(localized: "Try a more stable network, or tap the quality indicator and choose Standard Compatibility."))
+                    tip(String(localized: "Screen sharing feels slow?"), detail: String(localized: "Tap the quality indicator and try Low Bandwidth Video. If video keeps freezing, choose Standard Compatibility."))
                 }
                 NavigationLink {
                     PocketScreenAboutView()

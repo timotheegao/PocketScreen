@@ -63,6 +63,7 @@
 "Couldn’t Fill Password" = "Couldn’t Fill Password";
 "Couldn’t Start Screen Sharing" = "Couldn’t Start Screen Sharing";
 "Couldn’t access Keychain. Unlock this device and try again." = "Couldn’t access Keychain. Unlock this device and try again.";
+"Couldn’t confirm clipboard delivery." = "Couldn’t confirm clipboard delivery.";
 "Couldn’t enter the password." = "Couldn’t enter the password.";
 "Couldn’t load the license." = "Couldn’t load the license.";
 "Couldn’t load your saved Macs." = "Couldn’t load your saved Macs.";
@@ -71,12 +72,12 @@
 "Couldn’t save the Wi-Fi association." = "Couldn’t save the Wi-Fi association.";
 "Couldn’t save this Mac. Try again." = "Couldn’t save this Mac. Try again.";
 "Couldn’t search for Macs. Check Wi-Fi." = "Couldn’t search for Macs. Check Wi-Fi.";
-"Couldn’t send clipboard text." = "Couldn’t send clipboard text.";
 "Couldn’t start Screen Sharing. Check the Mac address and sign-in method." = "Couldn’t start Screen Sharing. Check the Mac address and sign-in method.";
 "Couldn’t update the last connection." = "Couldn’t update the last connection.";
 "Current Connection" = "Current Connection";
 "Default Controls" = "Default Controls";
 "Delete" = "Delete";
+"Desktop Gestures" = "Desktop Gestures";
 "Direct Touch" = "Direct Touch";
 "Direct Wi-Fi" = "Direct Wi-Fi";
 "Disconnect" = "Disconnect";
@@ -166,6 +167,7 @@
 "Other Method (Type %@)" = "Other Method (Type %@)";
 "Packet Gaps" = "Packet Gaps";
 "Packet Loss" = "Packet Loss";
+"Pinch to zoom. Drag with three fingers to move the zoomed view without moving the Mac pointer." = "Pinch to zoom. Drag with three fingers to move the zoomed view without moving the Mac pointer.";
 "PocketScreen" = "PocketScreen";
 "PocketScreen uses the screen sharing built into macOS." = "PocketScreen uses the screen sharing built into macOS.";
 "Quality Mode" = "Quality Mode";
@@ -198,6 +200,7 @@
 "Screen Data Encryption" = "Screen Data Encryption";
 "Screen Sharing Unavailable at This Address" = "Screen Sharing Unavailable at This Address";
 "Screen sharing feels slow?" = "Screen sharing feels slow?";
+"Scroll and right-click" = "Scroll and right-click";
 "Send to Mac Clipboard" = "Send to Mac Clipboard";
 "Shift" = "Shift";
 "Show Controls" = "Show Controls";
@@ -205,6 +208,7 @@
 "Shows or hides the onscreen keyboard and Mac shortcuts" = "Shows or hides the onscreen keyboard and Mac shortcuts";
 "Sign-In Encryption" = "Sign-In Encryption";
 "Sign-In Method" = "Sign-In Method";
+"Slide two fingers to scroll. Tap with two fingers to right-click." = "Slide two fingers to scroll. Tap with two fingers to right-click.";
 "Spotlight ⌘Space" = "Spotlight ⌘Space";
 "Standard" = "Standard";
 "Standard Compatibility" = "Standard Compatibility";
@@ -217,6 +221,7 @@
 "Tailscale" = "Tailscale";
 "Tailscale Only" = "Tailscale Only";
 "Tap the password field on your Mac’s screen. Fill the password, then tap Return." = "Tap the password field on your Mac’s screen. Fill the password, then tap Return.";
+"Tap the quality indicator and try Low Bandwidth Video. If video keeps freezing, choose Standard Compatibility." = "Tap the quality indicator and try Low Bandwidth Video. If video keeps freezing, choose Standard Compatibility.";
 "Tap to connect over Wi-Fi" = "Tap to connect over Wi-Fi";
 "Technical Details" = "Technical Details";
 "Text sent. Paste on your Mac with ⌘V." = "Text sent. Paste on your Mac with ⌘V.";
@@ -230,7 +235,6 @@
 "This address doesn’t support the expected screen sharing protocol. Check the address and port." = "This address doesn’t support the expected screen sharing protocol. Check the address and port.";
 "Trackpad" = "Trackpad";
 "Troubleshooting" = "Troubleshooting";
-"Try a more stable network, or tap the quality indicator and choose Standard Compatibility." = "Try a more stable network, or tap the quality indicator and choose Standard Compatibility.";
 "Try choosing Apple SRP (Type 36) in Advanced Options." = "Try choosing Apple SRP (Type 36) in Advanced Options.";
 "Turn on Screen Sharing" = "Turn on Screen Sharing";
 "Types 30 and 33 require a username and password of up to 63 UTF-8 bytes each, without null characters. You can select Type 36 instead." = "Types 30 and 33 require a username and password of up to 63 UTF-8 bytes each, without null characters. You can select Type 36 instead.";
@@ -251,5 +255,6 @@
 "Waiting for Screen" = "Waiting for Screen";
 "Wake Screen" = "Wake Screen";
 "Wi-Fi     Dec 4  09:41" = "Wi-Fi     Dec 4  09:41";
+"Zoom and pan" = "Zoom and pan";
 "   Finder    File    Edit" = "   Finder    File    Edit";
 "   Finder    File    Edit    View    Go    Window    Help" = "   Finder    File    Edit    View    Go    Window    Help";

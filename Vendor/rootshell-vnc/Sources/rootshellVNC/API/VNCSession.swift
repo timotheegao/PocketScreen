@@ -1129,7 +1129,7 @@ public final class VNCSession {
     @ObservationIgnored
     private var pendingClipboardUploads = 0
     @ObservationIgnored
-    private var clipboardUploadFailures: UInt64 = 0
+    private var clipboardWrite: (id: UUID, permit: ClipboardWritePermit, reply: AsyncStream<Bool>.Continuation)?
     private let diagnostics = ConnectionDiagnostics()
     private let logger = VNCLogger(category: "Session")
     /// GPU renderer for Standard-mode (including Apple Adaptive DCT) updates.
@@ -1934,20 +1934,31 @@ public final class VNCSession {
         guard !Task.isCancelled, connectionState.isConnected,
               let transport = transportSession else { return false }
         let generation = inputGeneration
-        let failures = clipboardUploadFailures
-        guard pendingClipboardUploads == 0 else { return false }
-        sendClipboardText(text)
-        // Later pointer motion must not keep the clipboard operation open.
+        guard clipboardWrite == nil, pendingClipboardUploads == 0 else { return false }
+        let id = UUID()
+        let (stream, reply) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let deadline = ContinuousClock.now + .seconds(3)
-        while pendingClipboardUploads > 0 {
-            guard !Task.isCancelled, generation == inputGeneration,
-                  transportSession === transport, connectionState.isConnected,
-                  ContinuousClock.now < deadline else { return false }
-            try? await Task.sleep(for: .milliseconds(15))
+        let permit = ClipboardWritePermit(deadline: deadline)
+        reply.onTermination = { _ in permit.cancel() }
+        clipboardWrite = (id, permit, reply)
+        pendingClipboardUploads += 1
+        enqueueInput(.clipboard(.text(text), requestID: id))
+        let timeout = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            reply.finish()
         }
-        return !Task.isCancelled && generation == inputGeneration &&
-            transportSession === transport && connectionState.isConnected &&
-            pendingClipboardUploads == 0 && failures == clipboardUploadFailures
+        defer {
+            timeout.cancel()
+            reply.finish()
+            if clipboardWrite?.id == id { clipboardWrite = nil }
+            if generation == inputGeneration, inputQueue.discardClipboard(requestID: id) {
+                pendingClipboardUploads -= 1
+            }
+        }
+        var iterator = stream.makeAsyncIterator()
+        let written = await iterator.next()
+        return written == true && !Task.isCancelled && generation == inputGeneration &&
+            transportSession === transport && connectionState.isConnected
     }
 
     /// Fetch just the reply to this user action, never an unsolicited update,
@@ -4088,16 +4099,31 @@ public final class VNCSession {
                     try? await transport.sendScrollEvent(event)
                 case .gesture(let event):
                     try? await transport.sendGestureEvent(event)
-                case .clipboard(let content):
+                case .clipboard(let content, let requestID):
+                    if let requestID {
+                        guard let write = self.clipboardWrite,
+                              write.id == requestID, write.permit.canStart else {
+                            self.pendingClipboardUploads -= 1
+                            continue
+                        }
+                    }
+                    let written: Bool
                     do {
                         try await transport.sendClipboard(content)
+                        written = true
                     } catch {
-                        if self.inputGeneration == generation { self.clipboardUploadFailures &+= 1 }
+                        written = false
                         self.logger.warning(
                             "Failed to send clipboard: "
                                 + error.localizedDescription)
                     }
-                    if self.inputGeneration == generation { self.pendingClipboardUploads -= 1 }
+                    if self.inputGeneration == generation {
+                        self.pendingClipboardUploads -= 1
+                        if let write = self.clipboardWrite, write.id == requestID {
+                            write.reply.yield(written)
+                            write.reply.finish()
+                        }
+                    }
                 case .fileTransfer(let message):
                     do {
                         try await transport.sendAppleFileTransferMessage(message)
@@ -4316,6 +4342,8 @@ public final class VNCSession {
         inputTask?.cancel()
         inputTask = nil
         inputQueue.removeAll()
+        clipboardWrite?.reply.finish()
+        clipboardWrite = nil
         pendingClipboardUploads = 0
     }
 

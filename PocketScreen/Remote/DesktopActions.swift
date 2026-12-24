@@ -75,7 +75,7 @@ final class DesktopActions {
                 let sent = await client.sendClipboardText(text)
                 guard current() else { return }
                 notify(sent ? String(localized: "Text sent. Paste on your Mac with ⌘V.")
-                            : String(localized: "Couldn’t send clipboard text."))
+                            : String(localized: "Couldn’t confirm clipboard delivery."))
             case .fromMac:
                 let change = pasteboard.changeCount
                 let result = await client.receiveClipboardText()

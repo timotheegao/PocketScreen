@@ -151,6 +151,23 @@ struct LoopbackRFBIntegrationTests {
         }
     }
 
+    @Test func manualClipboardTransferPreservesUTF8WithoutInjectingPaste() async throws {
+        let (server, client, profile) = try configuredSession()
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let text = "Mac ↔ 手机\n🖥"
+        let written = await client.sendClipboardText(text)
+        #expect(written)
+        try await waitUntil { server.observedInputs == [.clipboard(text)] }
+        // This fixture only speaks standard RFB. Never return an echoed or cached write.
+        let unsupportedRead = await client.receiveClipboardText()
+        #expect(unsupportedRead == nil)
+        client.tapKey(0x61)
+        try await waitUntil { server.observedInputs.last == .key(false, 0x61) }
+        #expect(server.observedInputs == [.clipboard(text), .key(true, 0x61), .key(false, 0x61)])
+    }
+
     @Test func inactiveOrOversizedClipboardRequestsNeverReachTheTransport() async throws {
         let (server, client, profile) = try configuredSession()
         defer { client.disconnect() }

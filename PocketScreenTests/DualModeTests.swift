@@ -81,6 +81,29 @@ struct DualModeTests {
         #expect(!media)
     }
 
+    @Test func expiredOrCancelledClipboardCannotStartBeforeQueueCleanup() {
+        let live = ClipboardWritePermit(deadline: .now + .seconds(5))
+        #expect(live.canStart)
+        live.cancel()
+        #expect(!live.canStart)
+        let expired = ClipboardWritePermit(deadline: .now - .seconds(1))
+        #expect(!expired.canStart)
+    }
+
+    @Test func cancelledClipboardRemovesOnlyItsOwnUnsentPayload() {
+        var queue = SessionInputQueue()
+        let id = UUID()
+        queue.enqueue(.key(downFlag: true, keysym: 0x61))
+        queue.enqueue(.clipboard(.text("one"), requestID: id))
+        queue.enqueue(.clipboard(.text("two")))
+        queue.enqueue(.key(downFlag: false, keysym: 0x61))
+        let removed = queue.discardClipboard(requestID: id)
+        let repeated = queue.discardClipboard(requestID: id)
+        #expect(removed && !repeated)
+        #expect(queue.pending == [.key(downFlag: true, keysym: 0x61), .clipboard(.text("two")),
+                                  .key(downFlag: false, keysym: 0x61)])
+    }
+
     @Test func networkRedialOnlyFollowsAUsableTransportAndNeverLoops() {
         for error in [VNCProtocolError.timeout, .ioError("Network unavailable")] {
             var budget = NetworkRetryBudget()

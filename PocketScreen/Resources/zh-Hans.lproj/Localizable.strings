@@ -63,6 +63,7 @@
 "Couldn’t Fill Password" = "无法填入密码";
 "Couldn’t Start Screen Sharing" = "未能建立屏幕共享";
 "Couldn’t access Keychain. Unlock this device and try again." = "无法访问钥匙串。请确认 iPhone 已解锁后重试。";
+"Couldn’t confirm clipboard delivery." = "无法确认剪贴板文本是否已发送。";
 "Couldn’t enter the password." = "无法填入密码。";
 "Couldn’t load the license." = "无法读取许可文本。";
 "Couldn’t load your saved Macs." = "无法读取已保存的 Mac。";
@@ -71,12 +72,12 @@
 "Couldn’t save the Wi-Fi association." = "无法保存局域网绑定。";
 "Couldn’t save this Mac. Try again." = "无法保存 Mac。请重试。";
 "Couldn’t search for Macs. Check Wi-Fi." = "暂时无法搜索，请检查 Wi-Fi";
-"Couldn’t send clipboard text." = "无法确认剪贴板文本是否已发送。";
 "Couldn’t start Screen Sharing. Check the Mac address and sign-in method." = "屏幕共享协议协商失败。请核对服务器和认证方式。";
 "Couldn’t update the last connection." = "无法更新最近连接记录。";
 "Current Connection" = "当前连接";
 "Default Controls" = "默认操控";
 "Delete" = "退格";
+"Desktop Gestures" = "桌面手势";
 "Direct Touch" = "直接触控";
 "Direct Wi-Fi" = "局域网 Wi-Fi 直连";
 "Disconnect" = "断开连接";
@@ -166,6 +167,7 @@
 "Other Method (Type %@)" = "其他登录方式（类型 %@）";
 "Packet Gaps" = "丢包间隙次数";
 "Packet Loss" = "丢包";
+"Pinch to zoom. Drag with three fingers to move the zoomed view without moving the Mac pointer." = "双指捏合缩放。放大后三指拖动画面，Mac 指针会留在原位。";
 "PocketScreen" = "PocketScreen";
 "PocketScreen uses the screen sharing built into macOS." = "PocketScreen 使用 macOS 自带的屏幕共享。";
 "Quality Mode" = "画质模式";
@@ -198,6 +200,7 @@
 "Screen Data Encryption" = "画面传输加密";
 "Screen Sharing Unavailable at This Address" = "此地址无法使用屏幕共享";
 "Screen sharing feels slow?" = "远程画面卡顿";
+"Scroll and right-click" = "滚动与右键";
 "Send to Mac Clipboard" = "发送到 Mac 剪贴板";
 "Shift" = "Shift";
 "Show Controls" = "展开控制栏";
@@ -205,6 +208,7 @@
 "Shows or hides the onscreen keyboard and Mac shortcuts" = "显示或隐藏屏幕键盘与 Mac 快捷键";
 "Sign-In Encryption" = "登录加密";
 "Sign-In Method" = "登录方式";
+"Slide two fingers to scroll. Tap with two fingers to right-click." = "双指滑动可滚动内容，双指轻点可点按右键。";
 "Spotlight ⌘Space" = "Spotlight ⌘空格";
 "Standard" = "标准";
 "Standard Compatibility" = "标准兼容模式";
@@ -217,6 +221,7 @@
 "Tailscale" = "Tailscale";
 "Tailscale Only" = "仅 Tailscale";
 "Tap the password field on your Mac’s screen. Fill the password, then tap Return." = "先点 Mac 画面里的密码框，填入密码后点「按回车」。";
+"Tap the quality indicator and try Low Bandwidth Video. If video keeps freezing, choose Standard Compatibility." = "点按画质指示器，试试「低带宽视频」。如果画面仍然卡住，请选「标准兼容模式」。";
 "Tap to connect over Wi-Fi" = "点按通过 Wi-Fi 连接";
 "Technical Details" = "技术信息";
 "Text sent. Paste on your Mac with ⌘V." = "文本已发送，在 Mac 上按 ⌘V 粘贴。";
@@ -230,7 +235,6 @@
 "This address doesn’t support the expected screen sharing protocol. Check the address and port." = "此地址返回了无法识别的屏幕共享协议。请检查地址和端口。";
 "Trackpad" = "触控板";
 "Troubleshooting" = "连接遇到问题";
-"Try a more stable network, or tap the quality indicator and choose Standard Compatibility." = "试试更稳定的网络，或在远程工具栏点画质胶囊，选择「标准兼容模式」。";
 "Try choosing Apple SRP (Type 36) in Advanced Options." = "请在高级选项改用 Apple SRP（类型 36），再试一次。";
 "Turn on Screen Sharing" = "打开屏幕共享";
 "Types 30 and 33 require a username and password of up to 63 UTF-8 bytes each, without null characters. You can select Type 36 instead." = "类型 30 和 33 的用户名和密码必须不含空字符，各不超过 63 个 UTF-8 字节。可选择类型 36。";
@@ -251,5 +255,6 @@
 "Waiting for Screen" = "等待画面";
 "Wake Screen" = "唤醒屏幕";
 "Wi-Fi     Dec 4  09:41" = "Wi-Fi     12月4日  09:41";
+"Zoom and pan" = "缩放与平移";
 "   Finder    File    Edit" = "   Finder    文件    编辑";
 "   Finder    File    Edit    View    Go    Window    Help" = "   Finder    文件    编辑    显示    前往    窗口    帮助";

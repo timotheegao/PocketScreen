@@ -21,6 +21,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         case pointer(UInt8, UInt16, UInt16)
         case key(Bool, UInt32)
         case resize(UInt16, UInt16)
+        case clipboard(String)
     }
 
     let port: UInt16
@@ -170,6 +171,13 @@ final class LoopbackRFBServer: @unchecked Sendable {
             case 5:
                 let body = try receive(5, from: client)
                 recording.withLock { inputs.append(.pointer(body[0], word(body, at: 1), word(body, at: 3))) }
+            case 6:
+                let header = try receive(7, from: client)
+                let count = (Int(word(header, at: 3)) << 16) | Int(word(header, at: 5))
+                guard count <= 1_048_576,
+                      let text = String(data: try receive(count, from: client), encoding: .utf8)
+                else { throw Fault.unexpectedInput }
+                recording.withLock { inputs.append(.clipboard(text)) }
             case 251:
                 let header = try receive(7, from: client)
                 _ = try receive(Int(header[5]) * 16, from: client)
