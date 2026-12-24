@@ -534,11 +534,12 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         sendPointer(mask: 0)
     }
 
-    private func beginScroll(at target: CGPoint, delta: CGPoint, time: TimeInterval) {
+    private func beginScroll(at target: CGPoint, delta: CGPoint, time: TimeInterval, movePointer: Bool = true) {
         lastPrimaryClick = nil
         pointer = target
         scrollTarget = target
-        let sample = scroll.begin(delta, at: time)
+        var sample = scroll.begin(delta, at: time)
+        sample.movePointer = movePointer
         emit([sample])
         updateCursorPosition()
     }
@@ -629,7 +630,12 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     func pointerInteraction(_ interaction: UIPointerInteraction, regionFor request: UIPointerRegionRequest,
                             defaultRegion: UIPointerRegion) -> UIPointerRegion? {
         updateHover(at: request.location, active: true)
-        return hovering ? defaultRegion : nil
+        guard hovering else { return nil }
+        // A canvas-wide region can stay active for the whole session. Keep asking
+        // for locations even when UIKit coalesces hover recognizer callbacks.
+        let location = request.location
+        let rect = CGRect(x: location.x - 1, y: location.y - 1, width: 2, height: 2)
+        return UIPointerRegion(rect: rect.intersection(defaultRegion.rect), identifier: "remote.canvas" as NSString)
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -641,7 +647,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         updateHover(at: .zero, active: false)
     }
 
-    private func updateHover(at point: CGPoint, active: Bool) {
+    func updateHover(at point: CGPoint, active: Bool) {
         guard ready, touchesInOrder.isEmpty, !mouseScrolling else { return }
         let wasHovering = hovering
         hovering = active && viewportTransform.frame.contains(point)
@@ -663,11 +669,17 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         recognizer.setTranslation(.zero, in: self)
         switch recognizer.state {
         case .began:
+            let location = recognizer.location(in: self)
+            guard viewportTransform.frame.contains(location) else { return }
             onInteraction()
             let ending = scroll.cancel()
             emit(ending)
+            // A wheel event can be the first location after a click. Synchronize
+            // it before locking the scroll target, without a second RFB move.
+            mouseScrolling = false
+            updateHover(at: location, active: true)
             mouseScrolling = true
-            beginScroll(at: viewportTransform.framebufferPoint(recognizer.location(in: self)), delta: delta, time: now)
+            beginScroll(at: pointer, delta: delta, time: now, movePointer: false)
         case .changed where mouseScrolling:
             if let sample = scroll.change(delta, at: now) { emit([sample]) }
         case .ended, .cancelled, .failed:
