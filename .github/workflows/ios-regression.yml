@@ -1,7 +1,7 @@
 name: iOS regression tests
 on:
   push:
-    branches: [codex/mobile-experience]
+    branches: [codex/mobile-experience, codex/immersive-touch]
   workflow_dispatch:
 permissions:
   contents: read
