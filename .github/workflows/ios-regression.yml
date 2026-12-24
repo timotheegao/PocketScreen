@@ -16,7 +16,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          ref: 115a2afa4595a56d15d31ba893e16bed13812be9
       - name: Select available iPhone and iPad simulators
         run: |
           git rev-parse HEAD
@@ -34,21 +33,22 @@ jobs:
               with open(os.environ["GITHUB_ENV"],"a") as env:
                   print(prefix.upper()+"="+target["udid"], file=env)
           '
-      - name: Select software keyboard with an English initial input source
+      - name: Select a docked simulator keyboard
         run: defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
       - name: Test English hardware key, Pinyin composition and docked keyboard geometry
-        env:
-          TEST_RUNNER_POCKETSCREEN_TEST_LANGUAGE: en
         run: |
+          status=0
           for sim in "$IPHONE" "$IPAD"; do
             xcrun simctl bootstatus "$sim" -b
             xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
               -destination "platform=iOS Simulator,id=$sim" \
               -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
-              -testLanguage en -testRegion US \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testCanvasModesKeyboardAndExplicitUnlock \
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testPortraitKeyboardKeepsZoomedDesktopCenter \
               -only-testing:PocketScreenUITests/PocketScreenUITests/testKeyboardAccessoryDuringComposition \
               -only-testing:PocketScreenUITests/PocketScreenUITests/testLandscapeZoomAndKeyboardLayout \
               -only-testing:PocketScreenUITests/PocketScreenUITests/testMatchedDesktopFillsWindowThroughRotationAndKeyboard \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testPointerAndTouchKeepKeyboardClosedUntilRequested
+              -only-testing:PocketScreenUITests/PocketScreenUITests/testPointerAndTouchKeepKeyboardClosedUntilRequested || status=1
             xcrun simctl shutdown "$sim"
           done
+          exit "$status"

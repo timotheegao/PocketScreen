@@ -212,6 +212,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testPortraitKeyboardKeepsZoomedDesktopCenter() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -266,6 +268,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testCanvasModesKeyboardAndExplicitUnlock() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -419,6 +423,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testLandscapeZoomAndKeyboardLayout() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -475,8 +481,13 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testPointerAndTouchKeepKeyboardClosedUntilRequested() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
+        // This test expects the first Latin key to commit immediately. In Pinyin
+        // it must stay marked until a candidate is selected (covered separately).
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         launch(app)
         let canvas = app.otherElements["remote.canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
@@ -511,6 +522,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testMatchedDesktopFillsWindowThroughRotationAndKeyboard() throws {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture"]
         launch(app)
@@ -777,14 +790,28 @@ final class PocketScreenUITests: XCTestCase {
     private func assertKeyboardLayout(_ app: XCUIApplication, canvas: XCUIElement) {
         let escape = app.buttons["key.ff1b"]
         let topBar = app.buttons["remote.keyboard"]
+        let shift = app.buttons["key.modifier.Shift"]
+        let keyboard = app.keyboards.firstMatch
+        let q = keyboard.keys.matching(NSPredicate(format: "label IN %@", ["q", "Q"])).firstMatch
+        // While rotating, the keyboard accessibility tree can still have keys
+        // in its own (0,0)-based coordinates. Require the docked layout to settle.
+        let settled = NSPredicate { _, _ in
+            guard keyboard.exists, q.exists, q.isHittable, escape.isHittable else { return false }
+            let key = q.frame
+            return !key.isEmpty && keyboard.frame.contains(CGPoint(x: key.midX, y: key.midY))
+                && canvas.frame.maxY <= min(shift.frame.minY, escape.frame.minY) + 1
+                && max(shift.frame.maxY, escape.frame.maxY) <= key.minY + 1
+        }
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)], timeout: 6)
+        guard result == .completed else {
+            attachScreenshot("Keyboard layout did not settle")
+            XCTFail("Keyboard \(keyboard.frame), Q \(q.exists ? q.frame : .zero), Shift \(shift.frame), Escape \(escape.frame), canvas \(canvas.frame)")
+            return
+        }
         XCTAssertGreaterThan(canvas.frame.height, 0)
         XCTAssertGreaterThanOrEqual(canvas.frame.minY + 1, topBar.frame.maxY)
-        let shift = app.buttons["key.modifier.Shift"]
         XCTAssertLessThanOrEqual(canvas.frame.maxY, min(shift.frame.minY, escape.frame.minY) + 1)
-        let q = app.keyboards.keys["q"]
-        if q.exists {
-            XCTAssertLessThanOrEqual(max(shift.frame.maxY, escape.frame.maxY), q.frame.minY + 1)
-        }
+        XCTAssertLessThanOrEqual(max(shift.frame.maxY, escape.frame.maxY), q.frame.minY + 1)
         XCTAssertTrue(escape.isHittable, "Escape \(escape.frame), Shift \(shift.frame), canvas \(canvas.frame), keyboard \(app.keyboards.firstMatch.frame)")
     }
 
