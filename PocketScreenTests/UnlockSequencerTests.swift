@@ -16,6 +16,47 @@ struct UnlockSequencerTests {
         #expect(Array(client.events.suffix(2)) == ["down:ff0d", "up:ff0d"])
     }
 
+    @Test func explicitSubmissionAppendsOneReturn() async throws {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        try await UnlockSequencer(pace: .zero).fill("a", on: client, submit: true, clearModifiers: {})
+        #expect(client.events == ["down:61", "up:61", "down:ff0d", "up:ff0d"])
+    }
+
+    @Test func losingLoginStateAfterLastCharacterSuppressesReturn() async {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        await #expect(throws: CancellationError.self) {
+            try await UnlockSequencer(pace: .zero).fill("a", on: client, submit: true,
+                isActive: { !client.events.contains("up:61") }, clearModifiers: {})
+        }
+        #expect(client.events == ["down:61", "up:61"])
+    }
+
+    @Test func rotatedKeyboardReservesOnlyTheMissingAccessoryInset() {
+        let window = CGRect(x: 0, y: 0, width: 834, height: 1210)
+        let bar = CGRect(x: 0, y: 818, width: 834, height: 52)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 870, bar: bar, windowBounds: window) == 52)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 830, bar: bar, windowBounds: window) == 12)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 818, bar: bar, windowBounds: window) == 0)
+        let floating = CGRect(x: 42, y: 432, width: 340, height: 99)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 870, bar: floating, windowBounds: window) == 0)
+    }
+
+    @Test func hardwareFocusRequiresAKeyboardAndAnInteractiveCanvas() {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let field = RemoteKeyField(keyboard: RemoteKeyboard(client: client))
+        field.configureFocus(requested: false, allowsHardware: true, attached: false)
+        #expect(!field.wantsFocus)
+        field.configureFocus(requested: false, allowsHardware: true, attached: true)
+        #expect(field.wantsFocus)
+        #expect(field.inputAccessoryView == nil)
+        field.configureFocus(requested: false, allowsHardware: false, attached: true)
+        #expect(!field.wantsFocus)
+        field.configureFocus(requested: true, allowsHardware: true, attached: false)
+        #expect(field.wantsFocus)
+        #expect(field.inputAccessoryView != nil)
+        #expect(client.events.isEmpty)
+    }
+
     @Test func validatesAllCharactersBeforeFirstKey() async {
         let client = RecordingMockSessionClient(drawDesktop: false)
         for password in ["abcé", "abc\n", "abc🔑", ""] {

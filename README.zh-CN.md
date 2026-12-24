@@ -4,9 +4,9 @@
 
 PocketScreen 是原生 iPhone 和 iPad 客户端，连接 macOS 自带的「屏幕共享」。Mac 端无需安装额外应用。
 
-- **双模式渲染。** 兼容的 Mac 可通过高性能模式使用 HEVC/UDP，目标最高 60 fps。标准模式通过 TCP 传输 RFB 帧缓冲，在锁屏或媒体链路异常时可作为兼容路径。
+- **双模式渲染。** 兼容的 Mac 可通过高性能模式使用 HEVC/UDP，目标最高 60 fps。低带宽视频可减少流量，运动时文字可能变模糊。标准模式通过 TCP 传输 RFB 帧缓冲，在锁屏或媒体链路异常时可作为兼容路径。
 - **局域网与 Tailscale。** 通过 Bonjour 发现 Mac，也可手动添加地址。同一台 Mac 可以保存局域网与 Tailscale 地址。自动模式优先尝试局域网，并可在认证前回退。
-- **原生操作。** 支持触控板、直接触控、键盘快捷键、iPad 分屏及可调整大小的窗口。Mac 支持动态分辨率时可用「匹配窗口尺寸」。界面提供简体中文和英文。
+- **原生操作。** 支持触控板、直接触控、外接键盘、iPad 分屏及可调整大小的窗口。Mac 支持动态分辨率时，iPhone 和 iPad 均可用「匹配窗口尺寸」。界面提供简体中文和英文。
 - **本地凭据。** 可选择将 Mac 密码保存在当前设备的 Keychain 中。
 
 ## 系统要求
@@ -20,18 +20,28 @@ PocketScreen 是原生 iPhone 和 iPad 客户端，连接 macOS 自带的「屏�
 1. 在 Mac 上打开 **系统设置 → 通用 → 共享**。如已开启「远程管理」，请先关闭，再开启「屏幕共享」，并在详情中选择允许连接的 Mac 账户。 [Apple 设置指南](https://support.apple.com/zh-cn/guide/mac-help/mh11848/mac)
 2. 在同一个 Wi‑Fi 或局域网中，允许 PocketScreen 使用本地网络，再从「局域网发现」选中 Mac，也可以手动输入局域网地址。屏幕共享默认使用 TCP 5900。
 3. 通过 Tailscale 连接时，让两台设备加入同一 tailnet 并允许访问该 Mac，然后填写 Mac 的 Tailscale IP 或 MagicDNS 名称。 [MagicDNS 文档](https://tailscale.com/docs/features/magicdns)
-4. 使用允许访问的 Mac 账户登录。远程锁屏时，通过工具栏的「解锁」面板唤醒屏幕，点选 Mac 密码框，再填入密码并发送回车。
+4. 使用允许访问的 Mac 账户登录。远程锁屏时，打开「解锁」面板，必要时先唤醒屏幕。**请自己点选 Mac 画面上的密码框**，确认焦点后再依次点「填入密码」和「按回车」。
+
+只有 Mac 明确报告锁屏且已保存密码时，才可在点好密码框后选择「验证身份、填入并回车」。点按钮并通过本机身份验证后，应用会填入已保存的密码并发送回车。仅凭画面识别无法启用此快捷操作。密码含可打印 ASCII 范围以外的字符时，请用键盘输入。
+
+## 操作桌面
+
+- 双指捏合缩放，放大后三指平移画面。双指滑动可滚动 Mac 上的内容。屏幕键盘遮挡桌面时，画面会对准最近一次可见的点击位置，收起键盘后恢复原视图。
+- 在「更多操作」中可手动发送或读取剪贴板纯文本，每次最多 1 MiB。发送后在 Mac 上按 ⌘V 粘贴。读取需要 Mac 支持剪贴板请求。解锁期间暂停剪贴板传输。
+- 在「画面与连接」中选择带宽设置，或在回落到标准模式后点「重试高性能视频」。看到桌面后，网络超时或 I/O 错误可触发一次同地址自动重连。Mac 正常关闭连接后需手动重连。
 
 ## 从源码构建和测试
 
 打开 `PocketScreen.xcodeproj`，选择共享的 **PocketScreen** scheme 和任一 iPhone 或 iPad 模拟器，点击 **Run**。仓库已包含工程和依赖锁文件，SwiftPM 会在首次构建时获取锁定的依赖。
 
-可用 `xcrun simctl list devices available` 查看模拟器。以下命令运行所有单元与回环集成测试。去掉 `-only-testing` 参数即可包含 UI 测试。
+可用 `xcrun simctl list devices available` 查看模拟器。第一条命令运行应用单元与回环集成测试，去掉 `-only-testing` 参数即可包含 UI 测试。第二条命令在 macOS 上单独运行传输层测试。
 
 ```sh
 xcodebuild -project PocketScreen.xcodeproj -scheme PocketScreen \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -onlyUsePackageVersionsFromResolvedFile -only-testing:PocketScreenTests test
+
+swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
 ```
 
 ### 自签名安装到自己的 iPhone 或 iPad

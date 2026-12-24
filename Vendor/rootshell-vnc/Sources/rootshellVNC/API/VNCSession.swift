@@ -1128,6 +1128,8 @@ public final class VNCSession {
     private var inputQueue = SessionInputQueue()
     @ObservationIgnored
     private var pendingClipboardUploads = 0
+    @ObservationIgnored
+    private var clipboardWrite: (id: UUID, permit: ClipboardWritePermit, reply: AsyncStream<Bool>.Continuation)?
     private let diagnostics = ConnectionDiagnostics()
     private let logger = VNCLogger(category: "Session")
     /// GPU renderer for Standard-mode (including Apple Adaptive DCT) updates.
@@ -1607,11 +1609,13 @@ public final class VNCSession {
         connectionState = .disconnected
     }
 
-    /// Immediately retry after automatic recovery has exhausted its attempts.
-    public func retryConnection() {
+    /// An explicit retry gets one dial even if the container manages the
+    /// recovery budget and has disabled the library's automatic policy.
+    @discardableResult
+    public func retryConnection() -> Bool {
         guard reconnectTask == nil,
               activeCredentials != nil,
-              connectionState.canConnect else { return }
+              connectionState.canConnect else { return false }
         intentionallyDisconnected = false
         // A deliberate retry earns a fresh media-recovery budget; otherwise a
         // session parked by `failAfterMediaBootstrapExhausted` would re-trip
@@ -1621,7 +1625,11 @@ public final class VNCSession {
         // The user asking for a retry is the resolution the declined states
         // were waiting for.
         automaticRecoveryDeclined = false
-        scheduleReconnect(immediate: true)
+        scheduleReconnect(immediate: true, minimumAttempts: 1)
+        // Make a synchronous disconnect able to cancel the queued task even
+        // before its first turn on the main actor.
+        connectionState = .reconnecting(attempt: 1, delay: 0)
+        return true
     }
 
     /// Reconnect an active session using a replacement configuration while
@@ -1919,6 +1927,74 @@ public final class VNCSession {
     /// - Parameter text: The text to place on the server's clipboard.
     public func sendClipboardText(_ text: String) {
         sendClipboard(.text(text))
+    }
+
+    /// Report transport write completion. RFB doesn't acknowledge a paste.
+    public func writeClipboardText(_ text: String) async -> Bool {
+        guard !Task.isCancelled, connectionState.isConnected,
+              let transport = transportSession else { return false }
+        let generation = inputGeneration
+        guard clipboardWrite == nil, pendingClipboardUploads == 0 else { return false }
+        let id = UUID()
+        let (stream, reply) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let deadline = ContinuousClock.now + .seconds(3)
+        let permit = ClipboardWritePermit(deadline: deadline)
+        reply.onTermination = { _ in permit.cancel() }
+        clipboardWrite = (id, permit, reply)
+        pendingClipboardUploads += 1
+        enqueueInput(.clipboard(.text(text), requestID: id))
+        let timeout = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            reply.finish()
+        }
+        defer {
+            timeout.cancel()
+            reply.finish()
+            if clipboardWrite?.id == id { clipboardWrite = nil }
+            if generation == inputGeneration, inputQueue.discardClipboard(requestID: id) {
+                pendingClipboardUploads -= 1
+            }
+        }
+        var iterator = stream.makeAsyncIterator()
+        let written = await iterator.next()
+        return written == true && !Task.isCancelled && generation == inputGeneration &&
+            transportSession === transport && connectionState.isConnected
+    }
+
+    /// Fetch just the reply to this user action, never an unsolicited update,
+    /// a cached pasteboard value or a late reply to an earlier request.
+    public func readAppleClipboardText() async -> String? {
+        guard !Task.isCancelled, supportsRemoteClipboardRequest,
+              let transport = transportSession, let request = requestAppleClipboard() else { return nil }
+        let (stream, reply) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let listener = addServerClipboardObserver { event in
+            switch event {
+            case .reply(let id, let content) where id == request:
+                if let text = content?.plainText { reply.yield(text) }
+                reply.finish()
+            case .requestFailed(let id) where id == request:
+                reply.finish()
+            default: break
+            }
+        }
+        let connection = addConnectionStateObserver { state in
+            if !state.isConnected { reply.finish() }
+        }
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(3))
+            reply.finish()
+        }
+        defer {
+            timeout.cancel()
+            removeConnectionStateObserver(connection)
+            removeServerClipboardObserver(listener)
+            reply.finish()
+        }
+        var iterator = stream.makeAsyncIterator()
+        let text = await iterator.next()
+        guard !Task.isCancelled, transportSession === transport,
+              connectionState.isConnected else { return nil }
+        return text
     }
 
     /// Send clipboard content to the VNC server. Representations the server
@@ -4023,15 +4099,31 @@ public final class VNCSession {
                     try? await transport.sendScrollEvent(event)
                 case .gesture(let event):
                     try? await transport.sendGestureEvent(event)
-                case .clipboard(let content):
+                case .clipboard(let content, let requestID):
+                    if let requestID {
+                        guard let write = self.clipboardWrite,
+                              write.id == requestID, write.permit.canStart else {
+                            self.pendingClipboardUploads -= 1
+                            continue
+                        }
+                    }
+                    let written: Bool
                     do {
                         try await transport.sendClipboard(content)
+                        written = true
                     } catch {
+                        written = false
                         self.logger.warning(
                             "Failed to send clipboard: "
                                 + error.localizedDescription)
                     }
-                    if self.inputGeneration == generation { self.pendingClipboardUploads -= 1 }
+                    if self.inputGeneration == generation {
+                        self.pendingClipboardUploads -= 1
+                        if let write = self.clipboardWrite, write.id == requestID {
+                            write.reply.yield(written)
+                            write.reply.finish()
+                        }
+                    }
                 case .fileTransfer(let message):
                     do {
                         try await transport.sendAppleFileTransferMessage(message)
@@ -4250,6 +4342,8 @@ public final class VNCSession {
         inputTask?.cancel()
         inputTask = nil
         inputQueue.removeAll()
+        clipboardWrite?.reply.finish()
+        clipboardWrite = nil
         pendingClipboardUploads = 0
     }
 

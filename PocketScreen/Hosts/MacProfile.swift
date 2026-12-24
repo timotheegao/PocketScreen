@@ -52,9 +52,17 @@ enum InputMode: String, Codable, CaseIterable, Sendable {
 }
 
 enum ConnectionPerformanceMode: String, Codable, CaseIterable, Sendable {
-    case autoHighPerformance, standard
+    case autoHighPerformance, lowBandwidth, standard
 
-    var title: String { self == .autoHighPerformance ? String(localized: "Auto (High Performance)") : String(localized: "Standard Compatibility") }
+    var prefersVideo: Bool { self != .standard }
+
+    var title: String {
+        switch self {
+        case .autoHighPerformance: String(localized: "Auto (High Performance)")
+        case .lowBandwidth: String(localized: "Low Bandwidth Video")
+        case .standard: String(localized: "Standard Compatibility")
+        }
+    }
 }
 
 enum DisplaySizingMode: String, Codable, CaseIterable, Sendable {

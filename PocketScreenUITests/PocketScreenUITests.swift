@@ -157,6 +157,46 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars[copy("画面与连接", "Display & Connection")].exists)
     }
 
+    func testExpandedDesktopAndExplicitVideoRetry() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        let initialHeight = canvas.frame.height
+        app.buttons["remote.hideControls"].tap()
+        XCTAssertTrue(app.buttons["remote.showControls"].waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(canvas.frame.height, initialHeight)
+        XCTAssertFalse(app.buttons["remote.status"].exists)
+        app.buttons["remote.showControls"].tap()
+        let status = app.buttons["remote.status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        status.tap()
+        let retry = app.buttons["details.retryVideo"]
+        reveal(retry, in: app)
+        retry.tap()
+        waitForEvent("retry-video", in: app)
+        XCTAssertEqual(status.label, copy("高性能", "High Performance"))
+        status.tap()
+        XCTAssertFalse(retry.exists)
+        let picker = app.buttons["details.performance"]
+        reveal(picker, in: app)
+        picker.tap()
+        app.buttons[copy("低带宽视频", "Low Bandwidth Video")].tap()
+        XCTAssertTrue(app.buttons["details.apply"].waitForExistence(timeout: 5))
+    }
+
+    func testReportedLoginOffersVerificationWithoutSendingKeys() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-locked-fixture"]
+        launch(app)
+        XCTAssertTrue(app.buttons["unlock.verify"].waitForExistence(timeout: 5))
+        XCTAssertFalse(eventLog(app).contains("down:"))
+        app.buttons["remote.unlock"].tap()
+        XCTAssertFalse(app.buttons["unlock.verify"].exists)
+        XCTAssertFalse(eventLog(app).contains("down:"))
+    }
+
     func testDismissedDetailsStopTakingSnapshots() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
@@ -172,6 +212,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testPortraitKeyboardKeepsZoomedDesktopCenter() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -226,6 +268,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testCanvasModesKeyboardAndExplicitUnlock() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -379,6 +423,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testLandscapeZoomAndKeyboardLayout() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
@@ -435,29 +481,51 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testPointerAndTouchKeepKeyboardClosedUntilRequested() {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
+        // This test expects the first Latin key to commit immediately. In Pinyin
+        // it must stay marked until a candidate is selected (covered separately).
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         launch(app)
         let canvas = app.otherElements["remote.canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
         if UIDevice.current.userInterfaceIdiom == .pad {
             let point = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.51))
             point.click()
-            waitForEvent("pointer:1:", in: app)
-            let afterClick = eventLog(app)
+            let events = app.staticTexts["fixture.events"]
+            let released = NSPredicate(format: "label MATCHES %@", ".*pointer:1:[^ ]+ pointer:0:.*")
+            expectation(for: released, evaluatedWith: events)
+            waitForExpectations(timeout: 5)
+            let afterClick = events.label
+            guard let clickRelease = afterClick.split(separator: " ").last(where: { $0.hasPrefix("pointer:0:") })
+            else { return XCTFail("Missing click release: \(afterClick)") }
+
+            let moved = NSPredicate { _, _ in
+                events.label.dropFirst(afterClick.count).split(separator: " ").contains {
+                    $0.hasPrefix("pointer:0:") && $0 != clickRelease
+                }
+            }
             let destination = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.49))
             destination.hover()
-            // UIKit may deliver the hover update when the wheel first activates the pointer.
-            // The wheel handler emits scroll events only. A new pointer packet at a different
-            // coordinate therefore exercises independent, button-free motion over the canvas.
+            // Allow the first hover to arrive before the canvas starts suppressing
+            // pointer updates during a wheel gesture.
+            _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 1)
             for delta in [54.0, -54.0] where !eventLog(app).contains("scroll:") {
                 destination.scroll(byDeltaX: 0, deltaY: delta)
             }
-            waitForEvent("scroll:", in: app)
-            let moves = String(eventLog(app).dropFirst(afterClick.count))
-            let clickRelease = afterClick.split(separator: " ").last { $0.hasPrefix("pointer:0:") }
-            XCTAssertTrue(moves.split(separator: " ").contains { $0.hasPrefix("pointer:0:") && $0 != clickRelease },
-                          "Hover produced no new remote coordinate: \(moves)")
+            let scrollEnded = NSPredicate(format: "label MATCHES %@", ".*scroll:[^ ]+:4( .*)?")
+            expectation(for: scrollEnded, evaluatedWith: events)
+            waitForExpectations(timeout: 5)
+            if !moved.evaluate(with: nil) {
+                // Some simulators activate the pointer on the first wheel gesture.
+                // Move away from both its target and the original click after phase .ended.
+                canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.55)).hover()
+            }
+            let hover = XCTNSPredicateExpectation(predicate: moved, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [hover], timeout: 5), .completed,
+                           "Hover produced no new remote coordinate: \(events.label)")
             point.rightClick()
             waitForEvent("pointer:4:", in: app)
         }
@@ -471,6 +539,8 @@ final class PocketScreenUITests: XCTestCase {
     }
 
     func testMatchedDesktopFillsWindowThroughRotationAndKeyboard() throws {
+        setSimulatorKeyboardMinimization(enabled: false)
+        defer { setSimulatorKeyboardMinimization(enabled: true) }
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture"]
         launch(app)
@@ -737,14 +807,30 @@ final class PocketScreenUITests: XCTestCase {
     private func assertKeyboardLayout(_ app: XCUIApplication, canvas: XCUIElement) {
         let escape = app.buttons["key.ff1b"]
         let topBar = app.buttons["remote.keyboard"]
+        let shift = app.buttons["key.modifier.Shift"]
+        let keyboard = app.keyboards.firstMatch
+        let q = keyboard.keys.matching(NSPredicate(format: "label IN %@", ["q", "Q"])).firstMatch
+        // While rotating, the keyboard accessibility tree can still have keys
+        // in its own (0,0)-based coordinates. Require the docked layout to settle.
+        let settled = NSPredicate { _, _ in
+            // The Pinyin candidate strip may temporarily capture key hit testing.
+            // Use the actual Q frame for geometry and verify Escape independently.
+            guard keyboard.exists, q.exists, escape.isHittable else { return false }
+            let key = q.frame
+            return !key.isEmpty && keyboard.frame.contains(CGPoint(x: key.midX, y: key.midY))
+                && canvas.frame.maxY <= min(shift.frame.minY, escape.frame.minY) + 1
+                && max(shift.frame.maxY, escape.frame.maxY) <= key.minY + 1
+        }
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)], timeout: 6)
+        guard result == .completed else {
+            attachScreenshot("Keyboard layout did not settle")
+            XCTFail("Keyboard \(keyboard.frame), Q \(q.exists ? q.frame : .zero), Shift \(shift.frame), Escape \(escape.frame), canvas \(canvas.frame)")
+            return
+        }
         XCTAssertGreaterThan(canvas.frame.height, 0)
         XCTAssertGreaterThanOrEqual(canvas.frame.minY + 1, topBar.frame.maxY)
-        let shift = app.buttons["key.modifier.Shift"]
         XCTAssertLessThanOrEqual(canvas.frame.maxY, min(shift.frame.minY, escape.frame.minY) + 1)
-        let q = app.keyboards.keys["q"]
-        if q.exists {
-            XCTAssertLessThanOrEqual(max(shift.frame.maxY, escape.frame.maxY), q.frame.minY + 1)
-        }
+        XCTAssertLessThanOrEqual(max(shift.frame.maxY, escape.frame.maxY), q.frame.minY + 1)
         XCTAssertTrue(escape.isHittable, "Escape \(escape.frame), Shift \(shift.frame), canvas \(canvas.frame), keyboard \(app.keyboards.firstMatch.frame)")
     }
 

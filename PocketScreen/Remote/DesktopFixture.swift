@@ -41,7 +41,8 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     private let feedback = CAShapeLayer()
 
     init(drawDesktop: Bool = true, path: RenderPath = .standard, matchesViewport: Bool = false,
-         connectionFailure: SessionError? = nil) {
+         connectionFailure: SessionError? = nil, locked: Bool = false) {
+        reportsLoginWindow = locked ? true : nil
         self.matchesViewport = matchesViewport
         self.connectionFailure = connectionFailure
         self.path = path
@@ -59,6 +60,16 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     var cursor = CanvasCursor()
     var performanceMode = ConnectionPerformanceMode.autoHighPerformance
     var displaySizingMode = DisplaySizingMode.matchClient
+    var canRetryHighPerformance: Bool {
+        isInputReady && !showsLoginPrompt && path == .standard && performanceMode.prefersVideo
+    }
+    func retryHighPerformance() -> Bool {
+        guard canRetryHighPerformance else { return false }
+        record("retry-video")
+        attemptGeneration &+= 1
+        path = .video
+        return true
+    }
     func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool {
         guard state == .connected else { return false }
         guard performance != performanceMode || sizing != displaySizingMode else { return true }
@@ -229,7 +240,8 @@ final class RecordingMockSessionClient: RemoteSessionClient {
 struct DesktopFixtureView: View {
     @State private var client = RecordingMockSessionClient(
         path: ProcessInfo.processInfo.arguments.contains("-video-fixture") ? .video : .standard,
-        matchesViewport: ProcessInfo.processInfo.arguments.contains("-match-fixture")
+        matchesViewport: ProcessInfo.processInfo.arguments.contains("-match-fixture"),
+        locked: ProcessInfo.processInfo.arguments.contains("-locked-fixture")
     )
     @State private var credentials: FixtureCredentialStore
     @State private var closed = false
@@ -253,10 +265,10 @@ struct DesktopFixtureView: View {
         if closed {
             ContentUnavailableView(String(localized: "Connection Ended"), systemImage: "desktopcomputer")
         } else {
-            RemoteDesktopScreen(client: client, profile: Self.profile, credentials: credentials, fixture: client) {
+            RemoteDesktopScreen(client: client, profile: Self.profile, credentials: credentials, fixture: client, close: {
                 client.disconnect()
                 closed = true
-            }
+            })
         }
     }
 }

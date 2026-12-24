@@ -47,6 +47,18 @@ struct ConnectionDetailsView: View {
                         Button(String(localized: "Apply Settings"), action: apply)
                             .accessibilityIdentifier("details.apply")
                     }
+                    if performance == .lowBandwidth {
+                        Text(String(localized: "Uses less bandwidth for video. Text may soften during motion."))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if client.canRetryHighPerformance, performance == client.performanceMode,
+                       sizing == client.displaySizingMode, !needsSave {
+                        Button(String(localized: "Retry Video")) {
+                            if client.retryHighPerformance() { dismiss() }
+                            else { message = String(localized: "Wait for your Mac to reconnect before applying these settings.") }
+                        }
+                        .accessibilityIdentifier("details.retryVideo")
+                    }
                     if let message {
                         Text(message).font(.footnote).foregroundStyle(.secondary)
                     }
@@ -57,6 +69,7 @@ struct ConnectionDetailsView: View {
                 Section {
                     Button(String(localized: "Optimize Unlocked Desktop")) {
                         client.confirmVisibleDesktop()
+                        dismiss()
                     }
                     .disabled(!client.isInputReady || client.reportsLoginWindow == true)
                     .accessibilityIdentifier("details.confirmDesktop")
@@ -170,6 +183,10 @@ private struct PictureMetricsRows: View {
         LabeledContent(String(localized: "Frame Rate"), value: metric(metrics.framesPerSecond, unit: "fps"))
         LabeledContent(String(localized: "Bitrate"), value: metric(metrics.snapshot?.statistics?.transport.recentBitrateKbps, unit: "kb/s"))
         LabeledContent(String(localized: "Packet Loss"), value: metric(metrics.snapshot?.statistics?.transport.recentPacketLossPercent, unit: "%"))
+        if let stats = metrics.snapshot?.statistics, metrics.snapshot?.path == .video {
+            LabeledContent(String(localized: "Packet Gaps"), value: String(stats.lossGapsDetected))
+            LabeledContent(String(localized: "Frames Dropped During Recovery"), value: String(stats.framesDroppedWhileGated))
+        }
     }
 
     private func metric(_ value: Double?, unit: String) -> String {

@@ -1,0 +1,78 @@
+name: iOS regression tests
+on:
+  push:
+    branches: [codex/mobile-experience]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    runs-on: xcode-27
+    name: ${{ matrix.device }} tests
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iPad, iPhone]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Select an available simulator
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          if [[ -d /Applications/Xcode_27.2.app ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun simctl list devices available -j | python3 -c '
+          import json, sys, os
+          devices = json.load(sys.stdin)["devices"]
+          versions = sorted((k for k in devices if ".iOS-" in k), reverse=True)
+          prefix = os.environ["DEVICE"]
+          matches = [d for k in versions for d in devices[k] if d["name"].startswith(prefix)]
+          if not matches:
+              sys.exit(f"No {prefix} simulator")
+          target = next((d for d in matches if "18 Pro" in d["name"] or "Pro 11" in d["name"]),matches[0])
+          print(prefix, target["name"])
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print("SIMULATOR_ID="+target["udid"], file=env)
+          '
+      - name: Boot simulator and wait for services
+        run: |
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+      - name: Run app, loopback and UI tests on iPhone
+        if: matrix.device == 'iPhone'
+        run: |
+          result="$RUNNER_TEMP/phone.xcresult"
+          trap 'if [[ -d "$result" ]]; then xcrun xcresulttool get test-results summary --path "$result"; fi' EXIT
+          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$result" \
+            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
+      - name: Run iPad interaction tests
+        if: matrix.device == 'iPad'
+        run: |
+          result="$RUNNER_TEMP/pad.xcresult"
+          trap 'if [[ -d "$result" ]]; then xcrun xcresulttool get test-results summary --path "$result"; fi' EXIT
+          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$result" \
+            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
+            -only-testing:PocketScreenUITests
+      - name: Shut down the simulator
+        if: ${{ !cancelled() && env.SIMULATOR_ID != '' }}
+        run: xcrun simctl shutdown "$SIMULATOR_ID" || true
+      - name: Verify unsigned Release build for iOS devices
+        if: ${{ !cancelled() && matrix.device == 'iPad' }}
+        run: |
+          xcodebuild -quiet build -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination 'generic/platform=iOS' -configuration Release \
+            -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO
+      - name: Test transport package
+        if: ${{ !cancelled() && matrix.device == 'iPhone' }}
+        run: swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests

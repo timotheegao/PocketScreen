@@ -2,6 +2,7 @@ import UIKit
 import CoreGraphics
 import Foundation
 import RFBProtocol
+import rootshellVNC
 import Testing
 @testable import PocketScreen
 
@@ -112,6 +113,77 @@ struct LoopbackRFBIntegrationTests {
         #expect(client.snapshot == nil)
         #expect(client.diagnostics == nil)
         #expect(server.observedInputs.last == .key(false, 0xff0d))
+        #expect(!client.canRetryHighPerformance && !client.retryHighPerformance())
+    }
+
+    @Test func explicitSingleRedialCanReplaceADroppedSocketAndBeCancelled() async throws {
+        for cancel in [false, true] {
+            let banner = [ProtocolVersion.v3_8.wireBytes()]
+            let server = try LoopbackRFBServer(scripts: [
+                .init(fragments: banner, servesDesktop: true, closeOnReturn: true),
+                .init(fragments: banner, servesDesktop: true)
+            ])
+            let config = VNCConfiguration(enableHighPerformanceMode: false, videoQualityMode: .standard,
+                displaySizingMode: .remoteDisplay, enableRemoteAudio: false,
+                reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0),
+                securityPolicy: .none)
+            let session = VNCSession(configuration: config)
+            defer { session.disconnect() }
+            try await session.connect(credentials: VNCCredentials(host: "127.0.0.1", port: server.port, password: ""))
+            try await waitUntil { session.transportPicture == .standard }
+            session.sendKeyEvent(downFlag: true, key: 0xff0d)
+            session.sendKeyEvent(downFlag: false, key: 0xff0d)
+            try await waitUntil { session.connectionState == .disconnected }
+            #expect(server.receivedVersions.count == 1)
+            #expect(session.retryConnection())
+            #expect(!session.retryConnection())
+            #expect(session.connectionState.isConnecting)
+            if cancel {
+                session.disconnect()
+                try await Task.sleep(for: .milliseconds(150))
+                #expect(server.receivedVersions.count == 1)
+                #expect(!session.retryConnection())
+            } else {
+                try await waitUntil { session.connectionState.isConnected && session.transportPicture == .standard }
+                #expect(server.receivedVersions.count == 2)
+            }
+            #expect(server.observedInputs == [.key(true, 0xff0d), .key(false, 0xff0d)])
+        }
+    }
+
+    @Test func manualClipboardTransferPreservesUTF8WithoutInjectingPaste() async throws {
+        let (server, client, profile) = try configuredSession()
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let text = "Mac ↔ 手机\n🖥"
+        let written = await client.sendClipboardText(text)
+        #expect(written)
+        try await waitUntil { server.observedInputs == [.clipboard(text)] }
+        // This fixture only speaks standard RFB. Never return an echoed or cached write.
+        let unsupportedRead = await client.receiveClipboardText()
+        #expect(unsupportedRead == nil)
+        client.tapKey(0x61)
+        try await waitUntil { server.observedInputs.last == .key(false, 0x61) }
+        #expect(server.observedInputs == [.clipboard(text), .key(true, 0x61), .key(false, 0x61)])
+    }
+
+    @Test func inactiveOrOversizedClipboardRequestsNeverReachTheTransport() async throws {
+        let (server, client, profile) = try configuredSession()
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let empty = await client.sendClipboardText("")
+        let large = await client.sendClipboardText(String(repeating: "字", count: 350_000))
+        #expect(!empty && !large)
+        client.setCanvasActive(false)
+        let suspended = await client.sendClipboardText("Do not send")
+        let received = await client.receiveClipboardText()
+        #expect(!suspended && received == nil)
+        client.setCanvasActive(true)
+        client.tapKey(0x41)
+        try await waitUntil { server.observedInputs.last == .key(false, 0x41) }
+        #expect(server.observedInputs == [.key(true, 0x41), .key(false, 0x41)])
     }
 
     @Test func controlledRestartDrainsOldInputsAndRetainsCanvasAndCredentials() async throws {
@@ -131,6 +203,7 @@ struct LoopbackRFBIntegrationTests {
         #expect(client.framebufferLayer === layer)
         #expect(!client.setModes(performance: .autoHighPerformance, sizing: .matchClient))
         try await waitUntil { client.state == .connected && server.receivedVersions.count == 3 }
+        #expect(!client.canRetryHighPerformance)
         #expect(reads == 1)
         #expect(server.observedInputs == [.pointer(1, 21, 30), .key(true, 0xffe1),
                                           .pointer(0, 21, 30), .key(false, 0xffe1)])
@@ -164,6 +237,31 @@ struct LoopbackRFBIntegrationTests {
         #expect(server.receivedVersions.count == 3)
         let stats = try #require(await client.diagnosticSnapshot())
         #expect(stats.statistics?.transport.framebufferUpdateCount ?? 0 > 0)
+    }
+
+    @Test func explicitRetryAfterFallbackRetainsVideoPreferenceAndCredentials() async throws {
+        let replacement = LoopbackRFBServer.Script(fragments: [ProtocolVersion.v3_8.wireBytes()],
+                                                    servesDesktop: true)
+        let (server, client, saved) = try configuredSession(replacements: [replacement, replacement],
+            sendsFrames: false, firstPictureTimeout: .milliseconds(600))
+        var profile = saved
+        profile.performanceMode = .lowBandwidth
+        defer { client.disconnect() }
+        var reads = 0
+        try await client.connect(to: profile) { reads += 1; return "fixture" }
+        try await waitUntil { client.canRetryHighPerformance }
+        #expect(client.performanceMode == .lowBandwidth && client.presentation.path == .standard)
+        client.setCanvasActive(false)
+        #expect(!client.canRetryHighPerformance)
+        #expect(!client.retryHighPerformance())
+        client.setCanvasActive(true)
+        let generation = client.attemptGeneration
+        #expect(client.retryHighPerformance())
+        #expect(!client.retryHighPerformance())
+        #expect(client.state == .reconnecting(toStandard: false) && !client.isInputReady)
+        try await waitUntil { client.isInputReady && server.receivedVersions.count == 4 }
+        #expect(client.attemptGeneration == generation + 1 && reads == 1)
+        #expect(client.performanceMode == .lowBandwidth && !client.canRetryHighPerformance)
     }
 
     @Test func standardReplacementWithoutPictureTimesOutOnlyInForeground() async throws {
@@ -247,6 +345,10 @@ struct LoopbackRFBIntegrationTests {
         var reads = 0
         try await client.connect(to: profile) { reads += 1; return "fixture" }
         try await waitUntil { server.receivedVersions.count == 3 && client.reportsLoginWindow == true && client.isInputReady }
+        #expect(client.showsLoginPrompt && !client.canRetryHighPerformance)
+        #expect(!client.retryHighPerformance())
+        let sent = await client.sendClipboardText("Do not send")
+        #expect(!sent)
         client.updateViewport(CGSize(width: 700, height: 390), scene: nil)
         client.confirmVisibleDesktop()
         try await UnlockSequencer(pace: .zero).fill("A!", on: client, clearModifiers: {})

@@ -21,4 +21,6 @@ SwiftNIO SSL vendors [BoringSSL at revision `817ab07e`](https://github.com/googl
 
 ## Vendored rootshell-vnc
 
-The [vendor directory](Vendor/rootshell-vnc) preserves the upstream license. PocketScreen carries the runtime sources and localization resources, with local changes to the package manifest, display sizing, frame presentation, input retirement, diagnostics, and session handoff. It omits the upstream example app, tests, and diagnostic tools.
+The [vendor directory](Vendor/rootshell-vnc) preserves the upstream license. PocketScreen carries the runtime sources and localization resources, with local changes to the package manifest, display sizing, frame presentation, input retirement, diagnostics, clipboard operations, and session recovery. It omits the upstream example app, diagnostic tools, and most upstream tests.
+
+The 1.3 candidate includes selected media recovery changes and [regression tests](Vendor/rootshell-vnc/Tests/RFBTransportTests/PocketScreenMediaRecoveryTests.swift) adapted from rootshell-vnc commits [dd8ad8c2](https://github.com/kitknox/rootshell-vnc/commit/dd8ad8c2b35059bac869cb27de5dcb4b2aa51a15) and [5ec9aff4](https://github.com/kitknox/rootshell-vnc/commit/5ec9aff4b78957439f32f2bbb2c9a74b6c0a87a5) under the same MIT license. The maximum wait for an RTP packet gap remains 300 ms.

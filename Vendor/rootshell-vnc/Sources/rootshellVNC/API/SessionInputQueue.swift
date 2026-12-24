@@ -1,5 +1,23 @@
 import Foundation
 import RFBProtocol
+import Synchronization
+
+/// AsyncStream termination can run outside the main actor. Close the gate
+/// synchronously so the input pump need not wait for the caller's defer.
+final class ClipboardWritePermit: Sendable {
+    private let cancelled = Mutex(false)
+    private let deadline: ContinuousClock.Instant
+
+    init(deadline: ContinuousClock.Instant) {
+        self.deadline = deadline
+    }
+
+    func cancel() { cancelled.withLock { $0 = true } }
+
+    var canStart: Bool {
+        cancelled.withLock { !$0 && ContinuousClock.now < deadline }
+    }
+}
 
 /// Ordered UI input waiting for the RFB control channel.
 ///
@@ -16,7 +34,7 @@ enum SessionInputEvent: Sendable, Equatable {
     case pointer(buttonMask: UInt8, x: UInt16, y: UInt16)
     case scroll(AppleScrollEvent)
     case gesture(AppleGestureEvent)
-    case clipboard(ClipboardContent)
+    case clipboard(ClipboardContent, requestID: UUID? = nil)
     /// A prebuilt file-transfer message kept in order with pointer input.
     case fileTransfer(Data)
     case clipboardRequest
@@ -78,6 +96,17 @@ struct SessionInputQueue: Sendable {
 
     func peek() -> SessionInputEvent? {
         pending.first
+    }
+
+    /// A timed-out or cancelled manual transfer may still be waiting behind
+    /// other input. Never remove another sender's clipboard item.
+    mutating func discardClipboard(requestID: UUID) -> Bool {
+        guard let index = pending.firstIndex(where: { event in
+            if case .clipboard(_, let id) = event { return id == requestID }
+            return false
+        }) else { return false }
+        pending.remove(at: index)
+        return true
     }
 
     mutating func removeAll() {

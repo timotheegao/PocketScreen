@@ -26,6 +26,8 @@
 	<array>
 		<string>_rfb._tcp</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Verify your identity before entering and submitting a saved Mac password.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PocketScreen uses your local network to find nearby Macs and connect to the ones you choose.</string>
 	<key>UIApplicationSceneManifest</key>

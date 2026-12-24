@@ -39,6 +39,7 @@ protocol RemoteSessionClient: AnyObject {
     var state: RemoteConnectionState { get }
     var isInputReady: Bool { get }
     var reportsLoginWindow: Bool? { get }
+    var showsLoginPrompt: Bool { get }
     var attemptGeneration: UInt64 { get }
     var diagnostics: SessionDiagnostics? { get }
     var presentation: CanvasPresentation { get }
@@ -46,6 +47,10 @@ protocol RemoteSessionClient: AnyObject {
     var framebufferSize: CGSize { get }
     var performanceMode: ConnectionPerformanceMode { get }
     var displaySizingMode: DisplaySizingMode { get }
+    var canRetryHighPerformance: Bool { get }
+    @discardableResult func retryHighPerformance() -> Bool
+    func sendClipboardText(_ text: String) async -> Bool
+    func receiveClipboardText() async -> String?
     @discardableResult func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool
     func updateViewport(_ size: CGSize, scene: UIWindowScene?)
     func setCanvasActive(_ active: Bool)
@@ -64,6 +69,12 @@ protocol RemoteSessionClient: AnyObject {
 }
 
 extension RemoteSessionClient {
+    var showsLoginPrompt: Bool { reportsLoginWindow == true }
+    var canRetryHighPerformance: Bool { false }
+    @discardableResult func retryHighPerformance() -> Bool { false }
+    func sendClipboardText(_ text: String) async -> Bool { false }
+    func receiveClipboardText() async -> String? { nil }
+
     func scroll(at point: CGPoint, delta: CGPoint, phase: AppleScrollEvent.Phase) {
         scroll(at: point, delta: delta, phase: phase, momentum: .none, movePointer: true)
     }

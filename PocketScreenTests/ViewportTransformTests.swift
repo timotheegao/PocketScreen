@@ -4,6 +4,103 @@ import UIKit
 @testable import PocketScreen
 
 struct ViewportTransformTests {
+    @MainActor @Test func hoverMovesWithoutWheelOrClickAndIgnoresLetterboxing() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        window.addSubview(canvas)
+        defer { canvas.detach() }
+        canvas.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0,
+                         allowsInput: true, generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+
+        canvas.updateHover(at: CGPoint(x: 80, y: 8), active: true)
+        canvas.updateHover(at: CGPoint(x: 80, y: 68), active: true)
+        canvas.updateHover(at: CGPoint(x: 80, y: 68), active: true)
+        canvas.updateHover(at: CGPoint(x: 160, y: 120), active: true)
+        canvas.updateHover(at: .zero, active: false)
+        #expect(client.events == ["pointer:0:320,208", "pointer:0:640,416"])
+        client.attemptGeneration += 1
+        canvas.updateHover(at: CGPoint(x: 200, y: 180), active: true)
+        #expect(client.events.count == 2)
+    }
+
+    @MainActor @Test func offscreenTrackpadTapRevealsPointerWithoutClicking() throws {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        defer { canvas.detach() }
+        canvas.frame = CGRect(x: 0, y: 0, width: 320, height: 208)
+        canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0,
+                         allowsInput: true, generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+        let cursor = try #require(canvas.layer.sublayers?[1])
+        let anchor = CGPoint(x: 80, y: 52)
+        canvas.finishTouch([.viewport(from: anchor, to: anchor, multiplier: 4), .pan(CGPoint(x: 20, y: 0))])
+        #expect(!canvas.bounds.contains(cursor.position))
+        canvas.finishTouch([.click(.zero, 1)])
+        #expect(client.events.isEmpty)
+        #expect(cursor.position == CGPoint(x: 160, y: 104))
+        canvas.finishTouch([.click(.zero, 1)])
+        #expect(client.events == ["pointer:1:380,260", "pointer:0:380,260"])
+
+        canvas.finishTouch([.pan(CGPoint(x: 200, y: 0)), .dragBegan(.zero), .dragEnded])
+        #expect(client.events.count == 2)
+        #expect(canvas.bounds.contains(cursor.position))
+        canvas.configure(size: client.framebufferSize, mode: .directTouch, resetCounter: 0,
+                         allowsInput: true, generation: client.attemptGeneration, onInteraction: {})
+        canvas.finishTouch([.click(CGPoint(x: 322, y: 80), 1)])
+        #expect(client.events.count == 2)
+    }
+
+    @MainActor @Test func keyboardFocusIsTemporaryAndDoesNotAffectTheUnlockPanel() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        window.addSubview(canvas)
+        window.layoutIfNeeded()
+        defer { canvas.detach() }
+        func layout(height: CGFloat, typing: Bool = false) {
+            canvas.frame = CGRect(x: 0, y: 0, width: 320, height: height)
+            canvas.configure(size: client.framebufferSize, mode: .directTouch, resetCounter: 0,
+                             allowsInput: true, generation: client.attemptGeneration,
+                             coveredBelow: height < 208, keyboardVisible: typing, onInteraction: {})
+            canvas.layoutIfNeeded()
+        }
+        layout(height: 208)
+        let layer = try #require(client.framebufferLayer?.superlayer)
+        let initial = layer.frame
+        canvas.finishTouch([.click(CGPoint(x: 215, y: 150), 1)])
+        layout(height: 160, typing: true)
+        layout(height: 104, typing: true)
+        #expect(layer.frame == CGRect(x: -270, y: -248, width: 640, height: 416))
+        #expect(client.events.count == 2)
+        layout(height: 104)
+        #expect(layer.frame.width == 160)
+        layout(height: 208)
+        #expect(layer.frame == initial)
+    }
+
+    @Test func typingKeepsFocusVisibleAcrossClippingAndRespectsExistingZoom() {
+        let full = CGSize(width: 402, height: 728)
+        let target = CGPoint(x: 1190, y: 2478)
+        var transform = ViewportTransform(viewport: full, framebuffer: CGSize(width: 1440, height: 2608))
+        transform.focusForTyping(at: target)
+        for height in [CGFloat(510), 340, 300] {
+            transform.resize(to: CGSize(width: full.width, height: height), unoccluded: full)
+            #expect(abs(transform.scale - 0.5) < 0.00001)
+            #expect(transform.isVisible(target))
+        }
+        transform.magnify(by: 1.5, around: transform.screenPoint(target))
+        let scale = transform.scale
+        transform.focusForTyping(at: target)
+        #expect(abs(transform.scale - scale) < 0.00001)
+        #expect(transform.isVisible(target))
+    }
+
     @MainActor @Test func dismantlingReplacedCanvasPreservesCurrentRendererAndScale() throws {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let old = RemoteCanvas(client: client)
