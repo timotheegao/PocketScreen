@@ -1,0 +1,49 @@
+name: iOS regression tests
+on:
+  push:
+    branches: [codex/mobile-experience]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Select available iPhone and iPad simulators
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available -j | python3 -c '
+          import json, sys, os
+          devices = json.load(sys.stdin)["devices"]
+          versions = sorted((k for k in devices if ".iOS-" in k), reverse=True)
+          for prefix in ["iPhone", "iPad"]:
+              matches = [d for k in versions for d in devices[k] if d["name"].startswith(prefix)]
+              if not matches:
+                  sys.exit(f"No {prefix} simulator")
+              target = next((d for d in matches if "18 Pro" in d["name"] or "Pro 11" in d["name"]),matches[0])
+              print(prefix, target["name"])
+              with open(os.environ["GITHUB_ENV"],"a") as env:
+                  print(prefix.upper()+"="+target["udid"], file=env)
+          '
+      - name: Run unit, loopback and interface tests on iPhone
+        run: |
+          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination "platform=iOS Simulator,id=$IPHONE" \
+            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
+      - name: Run iPad interaction tests
+        if: ${{ !cancelled() && env.IPAD != '' }}
+        run: |
+          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination "platform=iOS Simulator,id=$IPAD" \
+            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
+            -only-testing:PocketScreenUITests
+      - name: Test transport package
+        if: ${{ !cancelled() && hashFiles('Vendor/rootshell-vnc/Tests/**/*.swift') != '' }}
+        run: swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
