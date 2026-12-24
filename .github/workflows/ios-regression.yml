@@ -1,7 +1,7 @@
-name: iOS regression tests
+name: iOS compatibility checks
 on:
   push:
-    branches: [codex/mobile-experience]
+    branches: [codex/ios-compatibility]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,18 +10,16 @@ concurrency:
   cancel-in-progress: true
 jobs:
   simulator:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          ref: 618d93958dc9dcf88b11cf3ff9e0d04dff0d3668
       - name: Select available iPhone and iPad simulators
         run: |
-          if [[ -d /Applications/Xcode_27.2.app ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
+          git rev-parse HEAD
           xcodebuild -version
           xcrun simctl list devices available -j | python3 -c '
           import json, sys, os
@@ -38,21 +36,31 @@ jobs:
           '
       - name: Run unit, loopback and interface tests on iPhone
         run: |
-          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+          xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
             -destination "platform=iOS Simulator,id=$IPHONE" \
             -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
       - name: Run iPad interaction tests
         if: ${{ !cancelled() && env.IPAD != '' }}
         run: |
-          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+          xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
             -destination "platform=iOS Simulator,id=$IPAD" \
             -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
             -only-testing:PocketScreenUITests
       - name: Verify unsigned Release build for iOS devices
+        if: ${{ !cancelled() }}
         run: |
           xcodebuild -quiet build -project PocketScreen.xcodeproj -scheme PocketScreen \
             -destination 'generic/platform=iOS' -configuration Release \
             -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO
-      - name: Test transport package
-        if: ${{ !cancelled() && hashFiles('Vendor/rootshell-vnc/Tests/**/*.swift') != '' }}
-        run: swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
+  transport:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: 618d93958dc9dcf88b11cf3ff9e0d04dff0d3668
+      - run: |
+          git rev-parse HEAD
+          xcodebuild -version
+          swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
