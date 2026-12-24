@@ -86,6 +86,21 @@ struct DualModeTests {
         recovery.fellBackForMedia()
         let media = recovery.takeUnlockUpgrade()
         #expect(!media)
+
+        recovery = .init()
+        recovery.fellBackForLock()
+        recovery.clearUnlockUpgrade()
+        let cleared = recovery.takeUnlockUpgrade()
+        #expect(!recovery.mayUpgradeAfterUnlock && !cleared)
+        recovery.fellBackForLock()
+        let afterClear = recovery.takeUnlockUpgrade()
+        #expect(afterClear)
+        #expect(SessionRecovery.shouldFallBackForLock(reportedLoginWindow: true))
+        #expect(!SessionRecovery.shouldFallBackForLock(reportedLoginWindow: false))
+        #expect(!SessionRecovery.shouldFallBackForLock(reportedLoginWindow: nil))
+        #expect(!SessionRecovery.shouldAutoUpgradeAfterUnlock(isAppleServer: true, wasLocked: true, sawReportedLock: false))
+        #expect(SessionRecovery.shouldAutoUpgradeAfterUnlock(isAppleServer: true, wasLocked: true, sawReportedLock: true))
+        #expect(SessionRecovery.shouldAutoUpgradeAfterUnlock(isAppleServer: false, wasLocked: true, sawReportedLock: false))
     }
 
     @Test func safeViewportIgnoresKeyboardAndQuantizesBothOrientations() throws {

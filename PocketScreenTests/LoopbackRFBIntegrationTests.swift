@@ -1208,8 +1208,7 @@ extension LoopbackRFBIntegrationTests {
         #expect(server.frameTraffic.scales == [0.5, 1])
     }
 
-    @Test func scaledLockUsesVisionAndEncryptedPointer() async throws {
-        // Real BGRA overlay in the same framebuffer update as the DCT reference.
+    private func enterPasswordOverlay() throws -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let image = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 160), format: format).image { context in
@@ -1225,9 +1224,14 @@ extension LoopbackRFBIntegrationTests {
                                              space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
         context.draw(cg, in: CGRect(x: 0, y: 0, width: 512, height: 160))
-        var script = LoopbackRFBServer.Script.apple(.scaledEncrypted)
-        script.lockOverlay = Data([4, 0, 4, 176, 2, 0, 0, 160, 0, 0, 0, 0])
+        return Data([4, 0, 4, 176, 2, 0, 0, 160, 0, 0, 0, 0])
             + Data(bytes: try #require(context.data), count: 2048 * 160)
+    }
+
+    @Test func scaledLockUsesVisionAndEncryptedPointer() async throws {
+        // Real BGRA overlay in the same framebuffer update as the DCT reference.
+        var script = LoopbackRFBServer.Script.apple(.scaledEncrypted)
+        script.lockOverlay = try enterPasswordOverlay()
         let server = try LoopbackRFBServer(scripts: [.apple(), script])
         let (client, profile) = startupSession(server, standard: true)
         defer { client.disconnect() }
@@ -1241,6 +1245,30 @@ extension LoopbackRFBIntegrationTests {
         try await waitUntil { server.observedInputs.contains(.key(false, 0xff0d)) }
         #expect(server.observedInputs.filter { $0 == .pointer(1, x, y) }.count == 1)
         #expect(server.frameTraffic.encryptedPointers >= 2 && client.lockSignal.isLocked)
+    }
+
+    @Test func appleVisualLockDoesNotAutoUpgradeOnConfirm() async throws {
+        var script = LoopbackRFBServer.Script.apple(.scaledEncrypted)
+        script.lockOverlay = try enterPasswordOverlay()
+        script.reportsLockOverlay = false
+        let server = try LoopbackRFBServer(scripts: [.apple(), script])
+        var (client, profile) = startupSession(server, standard: true)
+        profile.displaySizingMode = .physical
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil(budget: .seconds(10)) { client.isInputReady && client.lockSignal.state == .locked }
+        #expect(client.reportsLoginWindow != true && client.lockSignal.visualPrompt)
+        let generation = client.attemptGeneration
+        var auto = client.preferences
+        auto.performanceMode = .autoHighPerformance
+        #expect(client.apply(auto))
+        // Both confirmations must stay on Standard without dropping the session,
+        // so clearUnlockUpgrade() prevents an upgrade on a subsequent check.
+        client.confirmVisibleDesktop()
+        client.confirmVisibleDesktop()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(client.state == .connected && client.presentation.path == .standard)
+        #expect(client.attemptGeneration == generation && server.authenticationCount == 1)
     }
 }
 

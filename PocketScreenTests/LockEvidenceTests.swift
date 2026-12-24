@@ -6,17 +6,17 @@ struct LockEvidenceTests {
     @Test func consumesOneEpisodeAcrossTransportAndPromptChanges() {
         var evidence = LockEvidence()
         evidence.observe(report: true, prompt: true)
-        #expect(evidence.signal.episode == 1)
+        #expect(evidence.signal.episode == 1 && evidence.sawReportedLock)
         evidence.observe(report: nil, prompt: false)
-        #expect(evidence.signal.isLocked)
+        #expect(evidence.signal.isLocked && evidence.sawReportedLock)
         evidence.observe(report: true, prompt: true)
-        #expect(evidence.signal.episode == 1)
+        #expect(evidence.signal.episode == 1 && evidence.sawReportedLock)
         evidence.observe(report: false, prompt: false)
-        #expect(evidence.signal.state == .checkingDesktop)
+        #expect(evidence.signal.state == .checkingDesktop && evidence.sawReportedLock)
         evidence.confirmedDesktop()
-        #expect(evidence.signal.state == .desktop)
+        #expect(evidence.signal.state == .desktop && !evidence.sawReportedLock)
         evidence.observe(report: false, prompt: true)
-        #expect(evidence.signal.state == .locked)
+        #expect(evidence.signal.state == .locked && !evidence.sawReportedLock)
         #expect(evidence.signal.episode == 2)
     }
 
@@ -125,5 +125,139 @@ struct LockEvidenceTests {
         #expect(abs(Int(x) - 2880) <= 8)
         #expect(abs(Int(y) - 2640) <= 8)
         #expect(try await inspect(menu: true) == nil)
+    }
+
+    @Test func toleratesCaretMarksHintBadgeAndScaledMatchTolerance() {
+        let user = line("Lin Xiaoyu", 0.5, 0.14)
+        for text in ["|Enter Password", "| Enter Password", "lEnter Password", "IEnter Password",
+                     "I Enter Password", "Enter Password ?", "Enter  Password", "|输入密码", "│輸入密碼"] {
+            #expect(target([line(text, 0.5, 0.095), user], reported: false) != nil)
+        }
+        for rejected in ["Forgot Password?", "Confirm Password", "IlEnter Password", "in password"] {
+            #expect(target([line(rejected, 0.5, 0.095), user], reported: false) == nil)
+        }
+        let field = line("Enter Password", 0.5, 0.095)
+        for badge in ["?", "？", "②", "(?)", "•", "→"] {
+            let icon = LockEvidence.Line(text: badge, confidence: 0.9,
+                                         bounds: CGRect(x: 0.56, y: 0.088, width: 0.015, height: 0.015))
+            #expect(target([field, user, icon], reported: false) != nil)
+        }
+        let farBadge = LockEvidence.Line(text: "?", confidence: 0.9,
+                                         bounds: CGRect(x: 0.85, y: 0.088, width: 0.015, height: 0.015))
+        let upperBadge = LockEvidence.Line(text: "?", confidence: 0.9,
+                                           bounds: CGRect(x: 0.56, y: 0.50, width: 0.015, height: 0.015))
+        let wordNext = LockEvidence.Line(text: "OK", confidence: 0.9,
+                                         bounds: CGRect(x: 0.56, y: 0.088, width: 0.02, height: 0.015))
+        let digitNext = LockEvidence.Line(text: "1", confidence: 0.9,
+                                          bounds: CGRect(x: 0.56, y: 0.088, width: 0.01, height: 0.015))
+        #expect(target([field, user, farBadge], reported: false) == nil)
+        #expect(target([field, user, upperBadge], reported: false) == nil)
+        #expect(target([field, user, wordNext], reported: false) == nil)
+        #expect(target([field, user, digitNext], reported: false) == nil)
+
+        let small = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let smallA = UnlockTarget(generation: 1, episode: 1, region: small, point: CGPoint(x: 500, y: 700))
+        #expect(smallA.matches(.init(generation: 1, episode: 1, region: small, point: CGPoint(x: 508, y: 708))))
+        #expect(!smallA.matches(.init(generation: 1, episode: 1, region: small, point: CGPoint(x: 509, y: 700))))
+
+        let retina = CGRect(x: 0, y: 0, width: 5120, height: 2880)
+        let retinaA = UnlockTarget(generation: 1, episode: 1, region: retina, point: CGPoint(x: 2560, y: 2600))
+        #expect(retinaA.matches(.init(generation: 1, episode: 1, region: retina, point: CGPoint(x: 2584, y: 2614))))
+        #expect(!retinaA.matches(.init(generation: 1, episode: 1, region: retina, point: CGPoint(x: 2586, y: 2600))))
+        #expect(!retinaA.matches(.init(generation: 1, episode: 1, region: retina, point: CGPoint(x: 2560, y: 2615))))
+    }
+
+    @Test func mergePrefersFocusedReadsWithoutDroppingConflicts() {
+        let userBounds = CGRect(x: 0.47, y: 0.125, width: 0.06, height: 0.018)
+        let fieldBounds = CGRect(x: 0.46, y: 0.088, width: 0.08, height: 0.016)
+        let full = [
+            LockEvidence.Line(text: "Lin Xiac", confidence: 1.0, bounds: userBounds.offsetBy(dx: 0.002, dy: 0)),
+            LockEvidence.Line(text: "Enter Password", confidence: 1.0, bounds: fieldBounds.offsetBy(dx: 0.002, dy: 0)),
+        ]
+        let focused = [
+            LockEvidence.Line(text: "Lin Xiaoyu", confidence: 1.0, bounds: userBounds),
+            LockEvidence.Line(text: "Enter Password", confidence: 1.0, bounds: fieldBounds),
+        ]
+        let merged = LockEvidence.merge(full: full, focused: focused)
+        #expect(merged.count == 2)
+        #expect(target(merged, reported: false) != nil)
+
+        let url = line("https://example.org", 0.4, 0.85)
+        #expect(target(LockEvidence.merge(full: full + [url], focused: focused), reported: false) == nil)
+        let otherUser = LockEvidence.Line(text: "Visitor", confidence: 1.0,
+                                          bounds: CGRect(x: 0.68, y: 0.125, width: 0.05, height: 0.018))
+        #expect(target(LockEvidence.merge(full: full + [otherUser], focused: focused), reported: false) == nil)
+
+        let signIn = LockEvidence.Line(text: "Sign In", confidence: 1.0,
+                                       bounds: CGRect(x: 0.47, y: 0.22, width: 0.06, height: 0.02))
+        let tinyDot = LockEvidence.Line(text: "•", confidence: 1.0,
+                                        bounds: CGRect(x: 0.47, y: 0.225, width: 0.005, height: 0.01))
+        let weakNoise = LockEvidence.Line(text: "noise", confidence: 0.3, bounds: signIn.bounds)
+        #expect(target(LockEvidence.merge(full: full + [signIn], focused: focused + [tinyDot]), reported: false) == nil)
+        #expect(target(LockEvidence.merge(full: full + [signIn], focused: focused + [weakNoise]), reported: false) == nil)
+    }
+
+    @Test @MainActor func visionOnRetinaLockWithLightPillCaretHintAndClock() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2560, height: 1440), format: format)
+        let region = CGRect(x: 0, y: 0, width: 5120, height: 2880)
+        func inspect(caret: Bool, url: Bool = false) async throws -> UnlockTarget? {
+            let image = renderer.image { ctx in
+                let cg = ctx.cgContext
+                let colors = [UIColor(red: 0.95, green: 0.72, blue: 0.35, alpha: 1).cgColor,
+                              UIColor(red: 0.15, green: 0.22, blue: 0.28, alpha: 1).cgColor,
+                              UIColor(white: 0.04, alpha: 1).cgColor] as CFArray
+                let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.55, 1])!
+                cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: 1440), options: [])
+                func drawCentered(_ text: NSString, y: CGFloat, font: UIFont, color: UIColor) {
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+                    let size = text.size(withAttributes: attrs)
+                    text.draw(at: CGPoint(x: (2560 - size.width) / 2, y: y - size.height / 2), withAttributes: attrs)
+                }
+                drawCentered("Fri Dec 18", y: 180, font: .systemFont(ofSize: 32, weight: .semibold), color: UIColor(white: 1, alpha: 0.88))
+                drawCentered("22:42", y: 300, font: .systemFont(ofSize: 130, weight: .bold), color: UIColor(white: 1, alpha: 0.85))
+                if url {
+                    drawCentered("https://example.org", y: 110, font: .systemFont(ofSize: 24), color: .white)
+                }
+                drawCentered("Lin Xiaoyu", y: 1260, font: .systemFont(ofSize: 13, weight: .semibold), color: .white)
+                let pill = CGRect(x: 1280 - 76, y: 1303 - 12, width: 152, height: 24)
+                UIColor(white: 0.68, alpha: 1).setFill()
+                UIBezierPath(roundedRect: pill, cornerRadius: 12).fill()
+                let pAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 12),
+                                                             .foregroundColor: UIColor(white: 1, alpha: 0.6)]
+                let pStr: NSString = "Enter Password"
+                let pSize = pStr.size(withAttributes: pAttrs)
+                let textX = pill.minX + 12
+                pStr.draw(at: CGPoint(x: textX, y: pill.midY - pSize.height / 2), withAttributes: pAttrs)
+                if caret {
+                    UIColor.white.setFill()
+                    UIRectFill(CGRect(x: textX - 1, y: pill.midY - 7, width: 1.5, height: 14))
+                }
+                let qRect = CGRect(x: pill.maxX + 7, y: pill.midY - 9, width: 18, height: 18)
+                UIColor(white: 1, alpha: 0.75).setStroke()
+                let circle = UIBezierPath(ovalIn: qRect)
+                circle.lineWidth = 1.5
+                circle.stroke()
+                let qAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 11, weight: .semibold),
+                                                             .foregroundColor: UIColor(white: 1, alpha: 0.9)]
+                let qSize = ("?" as NSString).size(withAttributes: qAttrs)
+                ("?" as NSString).draw(at: CGPoint(x: qRect.midX - qSize.width / 2, y: qRect.midY - qSize.height / 2),
+                                       withAttributes: qAttrs)
+            }
+            let pixels = try #require(image.cgImage)
+            let source = DisconnectBackdrop.image(pixels, region)
+            return try await Task.detached(priority: .utility) {
+                let frame = try #require(source.desktopEvidence())
+                return LockEvidence.inspect(frame, username: "linxiaoyu", reported: false, visualPrompt: true,
+                                            region: region, generation: 1, episode: 1)
+            }.value
+        }
+        let withoutCaret = try #require(try await inspect(caret: false))
+        let withCaret = try #require(try await inspect(caret: true))
+        #expect(withoutCaret.matches(withCaret))
+        #expect((2408...2712).contains(withCaret.point.x))
+        #expect((2582...2630).contains(withCaret.point.y))
+        #expect(try await inspect(caret: true, url: true) == nil)
     }
 }

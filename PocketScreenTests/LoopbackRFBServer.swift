@@ -29,6 +29,7 @@ final class LoopbackRFBServer: @unchecked Sendable {
         var relayed = false
         var ignoreRelease = false
         var lockOverlay: Data?
+        var reportsLockOverlay = true
         var rejectHalf = false
         var echoesDCT = false
         var lidGate: DispatchSemaphore?
@@ -577,14 +578,14 @@ private extension LoopbackRFBServer {
                     // Quantization tables and the initial layout share a credit.
                     layout[3] = 2
                     layout.append(Self.dctTables.dropFirst(4))
-                    if script.lockOverlay != nil { layout[35] = 0x1c }
+                    if script.lockOverlay != nil && script.reportsLockOverlay { layout[35] = 0x1c }
                     try send(stream.frame(layout), to: client)
                 } else if needsReference {
                     guard message[1] == 0 else { throw Fault.unexpectedInput }
                     needsReference = false
                     recording.withLock { traffic.regions.append(.resize(w, h)) }
                     var resize = Self.displays([physical], scale: scale)
-                    if script.lockOverlay != nil { resize[35] = 0x1c }
+                    if script.lockOverlay != nil && script.reportsLockOverlay { resize[35] = 0x1c }
                     if script.rejectHalf && scale == 0.5 {
                         try send(stream.frame(Self.displays([physical])), to: client)
                         continue

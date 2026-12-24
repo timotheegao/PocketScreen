@@ -55,6 +55,20 @@ struct SessionRecovery {
         return true
     }
 
+    mutating func clearUnlockUpgrade() { mayUpgradeAfterUnlock = false }
+
+    // Only server-reported Login Window requires leaving High Performance.
+    // An ordinary macOS user lock screen keeps the live session (with media
+    // deadlines still handling stalled startup) so reconnecting does not drop
+    // the last viewer and trigger ScreensharingAgent's ScreenState_Restore lock.
+    static func shouldFallBackForLock(reportedLoginWindow: Bool?) -> Bool {
+        reportedLoginWindow == true
+    }
+
+    static func shouldAutoUpgradeAfterUnlock(isAppleServer: Bool, wasLocked: Bool, sawReportedLock: Bool) -> Bool {
+        !(isAppleServer && wasLocked && !sawReportedLock)
+    }
+
     static func state(for wire: VNCConnectionState, standardTarget: Bool,
                       authenticationFailed: Bool) -> RemoteConnectionState {
         if authenticationFailed { return .failed(.authentication) }

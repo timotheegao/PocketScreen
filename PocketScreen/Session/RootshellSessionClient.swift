@@ -348,7 +348,8 @@ final class RootshellSessionClient: RemoteSessionClient {
             uninterruptedProbe = false
         }
         if lock && (!lockIndicated || (lockSignal.state == .locked && approvedTarget != nil)) {
-            if performanceMode == .autoHighPerformance && active.configuration.videoQualityMode == .standard {
+            if performanceMode == .autoHighPerformance && active.configuration.videoQualityMode == .standard
+                && (evidence.sawReportedLock || active.getDiagnostics().clientVersion?.isApple != true) {
                 recovery.fellBackForLock()
             }
             approvedTarget = nil
@@ -366,7 +367,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         previouslyReady = isInputReady
         reconcileAudio()
         reconcileClipboard()
-        if lock, active.configuration.videoQualityMode == .adaptive {
+        if lock, active.configuration.videoQualityMode == .adaptive,
+           SessionRecovery.shouldFallBackForLock(reportedLoginWindow: active.reportsLoginWindow) {
             fallBackToStandard(active, forLock: true, reason: "screen locked")
             return
         }
@@ -618,7 +620,9 @@ final class RootshellSessionClient: RemoteSessionClient {
         let signal = lockSignal
         let region = presentation.region
         let username = account
-        let target = await Task.detached(priority: .utility) { () -> UnlockTarget? in
+        // Unlock inspection runs while the user is actively waiting on the
+        // unlock card; userInitiated avoids QoS throttling past the 3 s budget.
+        let target = await Task.detached(priority: .userInitiated) { () -> UnlockTarget? in
             guard let frame = pixels.desktopEvidence() else { return nil }
             return LockEvidence.inspect(frame, username: username, reported: signal.reported,
                                         visualPrompt: signal.visualPrompt, region: region,
@@ -783,14 +787,18 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func applyDesktopConfirmation(_ active: VNCSession) {
         guard canvasActive, session === active, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true, active.transportPicture != nil else { return }
+        let isApple = active.getDiagnostics().clientVersion?.isApple == true
+        let mayAutoUpgrade = SessionRecovery.shouldAutoUpgradeAfterUnlock(
+            isAppleServer: isApple, wasLocked: lockIndicated, sawReportedLock: evidence.sawReportedLock)
         _ = promoteSilence(active)
         evidence.confirmedDesktop()
         lockIndicated = false
-        reconcileAudio()
-        reconcileClipboard()
-        if let endpoint, !udp.blocked(endpoint, path: routes.path()),
+        if !mayAutoUpgrade { recovery.clearUnlockUpgrade() }
+        if mayAutoUpgrade, let endpoint, !udp.blocked(endpoint, path: routes.path()),
            performanceMode == .autoHighPerformance && recovery.takeUnlockUpgrade(),
            reconnect(active, preferences: preferences, forceStandard: false) { return }
+        reconcileAudio()
+        reconcileClipboard()
         if displaySizingMode == .matchClient, supportsResize(active), active.standardGeometry?.scale == 0.5 {
             _ = reconnect(active, preferences: preferences, forceStandard: true)
             return
@@ -816,7 +824,7 @@ final class RootshellSessionClient: RemoteSessionClient {
         dialPath = routes.path()
         pendingSilence = nil
         udp.begin(endpoint, path: dialPath)
-        let plan = plan(preferences, forceStandard: lockIndicated, endpoint: endpoint)
+        let plan = plan(preferences, forceStandard: evidence.sawReportedLock, endpoint: endpoint)
         mediaStatus.resolved = plan.bandwidth
         var configuration = VNCConfiguration(
             enableHighPerformanceMode: plan.adaptive,
