@@ -11,12 +11,14 @@ struct RemoteKeyboardResponderView: UIViewRepresentable {
     let epoch: UInt64
     let onWindow: (Bool) -> Void
     let onInput: () -> Bool
+    var close: () -> Void = {}
 
     func makeUIView(context: Context) -> RemoteResponderHost { RemoteResponderHost(keyboard: keyboard) }
 
     func updateUIView(_ view: RemoteResponderHost, context: Context) {
         view.onWindow = onWindow
         view.onInput = onInput
+        view.software.close = close
         view.reconcileFocus(focus, generation: generation, epoch: epoch)
     }
 
@@ -197,6 +199,7 @@ final class HardwareKeyView: UIView {
     private let keys: PhysicalPresses
     var wantsFocus = false
     var pressInput: () -> Bool = { true }
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
     override var canBecomeFirstResponder: Bool { wantsFocus }
 
     init(keyboard: RemoteKeyboard) {
@@ -233,9 +236,11 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
     private let keyboard: RemoteKeyboard
     private let keys: PhysicalPresses
     private var updatingComposition = false
+    var close: () -> Void = {}
     var onInput: () -> Void = {}
     var pressInput: () -> Bool = { true }
     var wantsFocus = false
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
     override var canBecomeFirstResponder: Bool { wantsFocus }
 
     init(keyboard: RemoteKeyboard) {
@@ -243,7 +248,8 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
         keys = PhysicalPresses(keyboard)
         super.init(frame: .zero)
         delegate = self
-        let accessory = RemoteInputAccessory(keyboard: keyboard) { [weak self] in self?.onInput() }
+        let accessory = RemoteInputAccessory(keyboard: keyboard, onInput: { [weak self] in self?.onInput() },
+                                             close: { [weak self] in self?.close() })
         accessory.onHeightChange = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, isFirstResponder else { return }
@@ -355,7 +361,7 @@ private final class RemoteInputAccessory: UIInputView {
     private var barHeight: CGFloat = 99
     var onHeightChange: (() -> Void)?
 
-    init(keyboard: RemoteKeyboard, onInput: @escaping () -> Void) {
+    init(keyboard: RemoteKeyboard, onInput: @escaping () -> Void, close: @escaping () -> Void) {
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 99), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -363,7 +369,7 @@ private final class RemoteInputAccessory: UIInputView {
         height.isActive = true
         backgroundColor = UIColor(white: 0.10, alpha: 1)
         let content = UIHostingConfiguration {
-            KeyboardAccessoryBar(keyboard: keyboard, onInput: onInput)
+            KeyboardAccessoryBar(keyboard: keyboard, onInput: onInput, close: close)
         }.margins(.all, 0).makeContentView()
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)

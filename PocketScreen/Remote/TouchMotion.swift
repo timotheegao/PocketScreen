@@ -2,6 +2,10 @@ import CoreGraphics
 import Foundation
 import RFBProtocol
 
+enum DesktopGesture: Equatable {
+    case previousSpace, nextSpace, missionControl, appWindows, controls
+}
+
 struct TouchMotion {
     enum Action: Equatable {
         case click(CGPoint, UInt8)
@@ -14,13 +18,17 @@ struct TouchMotion {
         case scrollEnded(CGPoint, timestamp: TimeInterval)
         case scrollCancelled
         case viewport(from: CGPoint, to: CGPoint, multiplier: CGFloat)
+        case desktop(DesktopGesture)
     }
 
     private enum Intent {
-        case single, pointer, drag, pair, scroll, viewport, remainder, blocked
+        case single, brake, pointer, drag, pair, scroll, viewport, pan, triple, remainder, blocked
     }
 
-    static let holdDuration: TimeInterval = 0.23
+    static func holdDuration(for mode: InputMode) -> TimeInterval {
+        mode == .directTouch ? 0.20 : 0.23
+    }
+
     private static let tapDuration: TimeInterval = 0.25
     private static let tapSlop: CGFloat = 7
     private var intent = Intent.blocked
@@ -28,9 +36,12 @@ struct TouchMotion {
     private var previous: [CGPoint] = []
     private var began: TimeInterval = 0
     private var lastTap: (point: CGPoint, time: TimeInterval)?
-    private var quickDrag = false
-    private var pendingRightClick: CGPoint?
+    private var precedingTap: CGPoint?
+    private var pendingTap: Action?
     private var pairCanTap = false
+    private var pansViewport = false
+    private var firstContact: TimeInterval = 0
+    private var tripleCanTap = false
     private(set) var generation: UInt64?
 
     var canHold: Bool { intent == .single }
@@ -43,30 +54,39 @@ struct TouchMotion {
         self = Self(generation: generation)
     }
 
-    mutating func touchDown(_ points: [CGPoint], at time: TimeInterval) -> [Action] {
+    mutating func touchDown(_ points: [CGPoint], at time: TimeInterval, stoppingMomentum: Bool = false,
+                            pansViewport: Bool = false) -> [Action] {
         let actions = endActiveInput()
-        pairCanTap = previous.isEmpty || (intent == .single && time - began <= Self.tapDuration)
+        if previous.isEmpty { firstContact = time }
+        self.pansViewport = pansViewport
+        precedingTap = nil
         if points.count == 1 {
-            intent = .single
-            quickDrag = lastTap.map { time - $0.time <= 0.28 && distance(points[0], $0.point) <= 24 } ?? false
+            intent = stoppingMomentum ? .brake : .single
+            if !stoppingMomentum, let lastTap, time - lastTap.time <= 0.28 {
+                precedingTap = lastTap.point
+            }
         } else if points.count == 2 && (previous.isEmpty || (previous.count == 1 && intent != .remainder && intent != .blocked)) {
+            pairCanTap = previous.isEmpty || (intent == .single && time - began <= Self.tapDuration)
             intent = .pair
-            quickDrag = false
+        } else if points.count == 3, time - firstContact <= 0.18,
+                  previous.isEmpty || intent == .single || intent == .pair || intent == .brake {
+            tripleCanTap = previous.isEmpty || intent == .single || (intent == .pair && pairCanTap)
+            intent = .triple
         } else {
             intent = .blocked
         }
         lastTap = nil
-        pendingRightClick = nil
+        pendingTap = nil
         origin = points
         previous = points
         began = time
         return actions
     }
 
-    mutating func hold(at time: TimeInterval) -> [Action] {
-        guard intent == .single, time - began >= Self.holdDuration else { return [] }
+    mutating func hold(at time: TimeInterval, mode: InputMode = .trackpad) -> [Action] {
+        guard intent == .single, time - began >= Self.holdDuration(for: mode) else { return [] }
         intent = .drag
-        return [.dragBegan(previous[0])]
+        return [.dragBegan(mode == .directTouch ? origin[0] : previous[0])]
     }
 
     mutating func move(_ points: [CGPoint], at time: TimeInterval, mode: InputMode) -> [Action] {
@@ -74,9 +94,13 @@ struct TouchMotion {
         let last = previous[0]
         defer { previous = points }
         switch intent {
-        case .single:
+        case .single, .brake:
             guard distance(first, origin[0]) >= Self.tapSlop else { return [] }
-            if quickDrag {
+            // The first motion after a stationary hold can arrive in the same
+            // run loop turn as the timer. The contact timestamp wins.
+            let held = mode == .directTouch && intent == .single && time - began >= Self.holdDuration(for: mode)
+            let repeated = precedingTap.map { distance(origin[0], $0) <= (mode == .directTouch ? 14 : 24) } ?? false
+            if held || repeated {
                 intent = .drag
                 return [.dragBegan(origin[0]), .pointer(first, timestamp: time, dragging: true)]
             }
@@ -97,19 +121,42 @@ struct TouchMotion {
             let translation = distance(start, now)
             let spread = abs(separation(points) - separation(origin)) / 2
             guard max(translation, spread) >= 5 else { return [] }
+            // Three contacts often arrive on adjacent digitizer samples.
+            // Hold small two-finger movement briefly before committing to pan.
+            if mode == .directTouch, time - firstContact < 0.035, max(translation, spread) < 10 { return [] }
             if spread > translation {
                 intent = .viewport
                 return [viewport(from: origin, to: points)]
             }
+            if mode == .directTouch && pansViewport {
+                intent = .pan
+                return [.viewport(from: start, to: now, multiplier: 1)]
+            }
             intent = .scroll
             return [.scrollBegan(at: start, delta: subtract(now, start), timestamp: time)]
+        case .triple:
+            // Require travel from all three contacts along the dominant axis.
+            // A pinch with a resting finger must never switch Spaces.
+            let deltas = zip(points, origin).map { subtract($0, $1) }
+            if deltas.contains(where: { hypot($0.x, $0.y) >= 10 }) { tripleCanTap = false }
+            let delta = subtract(center(points), center(origin))
+            let horizontal = abs(delta.x) > abs(delta.y)
+            let primary = horizontal ? delta.x : delta.y
+            let cross = horizontal ? delta.y : delta.x
+            guard abs(primary) >= 42, abs(primary) > 1.35 * abs(cross),
+                  deltas.allSatisfy({ (horizontal ? $0.x : $0.y) / primary >= 0.4 }) else { return [] }
+            intent = .blocked
+            if horizontal { return [.desktop(primary < 0 ? .nextSpace : .previousSpace)] }
+            return [.desktop(primary < 0 ? .missionControl : .appWindows)]
         case .scroll:
             let delta = subtract(center(points), center(previous))
             return delta == .zero ? [] : [.scrollChanged(delta, timestamp: time)]
         case .viewport:
             return [viewport(from: previous, to: points)]
+        case .pan:
+            return [.viewport(from: center(previous), to: center(points), multiplier: 1)]
         case .remainder:
-            if distance(first, origin[0]) >= Self.tapSlop { pendingRightClick = nil }
+            if !withinTapSlop(points) { pendingTap = nil }
             return []
         case .blocked:
             return []
@@ -122,29 +169,39 @@ struct TouchMotion {
         switch intent {
         case .single:
             if let first = points.first, time - began <= Self.tapDuration, distance(first, origin[0]) < Self.tapSlop {
-                actions = [.click(first, 1)]
-                lastTap = (first, time)
+                // Lift-off rolls the finger sideways. Keep the pixel selected on
+                // contact, and keep two close taps on the same Mac double-click target.
+                var point = first
+                if mode == .directTouch {
+                    point = origin[0]
+                    if let precedingTap, distance(point, precedingTap) < Self.tapSlop { point = precedingTap }
+                }
+                actions = [.click(point, 1)]
+                lastTap = (point, time)
             }
-        case .drag, .pointer, .viewport:
+        case .drag, .pointer, .viewport, .pan:
             actions = move(points, at: time, mode: mode)
             if intent == .drag { actions.append(.dragEnded) }
         case .pair:
-            if pairCanTap, points.count == 2, time - began <= Self.tapDuration,
-               zip(points, origin).allSatisfy({ distance($0, $1) < Self.tapSlop }) {
-                if remaining.isEmpty { actions = [.click(center(points), 4)] }
-                else { pendingRightClick = center(points) }
+            if pairCanTap, time - firstContact <= Self.tapDuration, withinTapSlop(points) {
+                pendingTap = .click(center(points), 4)
+            }
+        case .triple:
+            actions = move(points, at: time, mode: mode)
+            if tripleCanTap, time - firstContact <= Self.tapDuration, withinTapSlop(points) {
+                pendingTap = .desktop(.controls)
             }
         case .scroll:
             let delta = points.count == previous.count ? subtract(center(points), center(previous)) : .zero
             actions = [.scrollEnded(delta, timestamp: time)]
         case .remainder:
-            if let rightClick = pendingRightClick, let first = points.first, time - began <= Self.tapDuration,
-               distance(first, origin[0]) < Self.tapSlop {
-                actions = [.click(rightClick, 4)]
-            }
-            pendingRightClick = nil
-        case .blocked:
+            if time - firstContact > Self.tapDuration || !withinTapSlop(points) { pendingTap = nil }
+        case .brake, .blocked:
             break
+        }
+        if remaining.isEmpty, let tap = pendingTap {
+            actions.append(tap)
+            pendingTap = nil
         }
         intent = remaining.isEmpty ? .blocked : .remainder
         origin = remaining
@@ -172,7 +229,15 @@ struct TouchMotion {
 
     private func separation(_ points: [CGPoint]) -> CGFloat { distance(points[0], points[1]) }
 
+    private func withinTapSlop(_ points: [CGPoint]) -> Bool {
+        points.count == origin.count && zip(points, origin).allSatisfy { distance($0, $1) < Self.tapSlop }
+    }
+
     private func center(_ points: [CGPoint]) -> CGPoint {
+        if points.count == 3 {
+            return CGPoint(x: (points[0].x + points[1].x + points[2].x) / 3,
+                           y: (points[0].y + points[1].y + points[2].y) / 3)
+        }
         guard points.count == 2 else { return points.first ?? .zero }
         return CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2)
     }
@@ -236,6 +301,10 @@ struct ScrollMotion {
     private var samples: [(delta: CGPoint, start: TimeInterval, end: TimeInterval)] = []
     private var lastTime: TimeInterval = 0
     var isCoasting: Bool { velocity != nil }
+    var shouldBrakeOnTap: Bool {
+        guard let velocity else { return false }
+        return hypot(velocity.x, velocity.y) >= 95
+    }
 
     mutating func begin(_ delta: CGPoint, at time: TimeInterval) -> Event {
         direct = true
@@ -247,6 +316,12 @@ struct ScrollMotion {
     mutating func change(_ delta: CGPoint, at time: TimeInterval) -> Event? {
         guard direct else { return nil }
         if time > lastTime {
+            // After a reversal, trailing samples in the old direction can
+            // otherwise send the content backwards as soon as the finger lifts.
+            if let previous = samples.last?.delta,
+               previous.x * delta.x + previous.y * delta.y < 0, hypot(delta.x, delta.y) >= 1 {
+                samples.removeAll(keepingCapacity: true)
+            }
             samples.append((delta, lastTime, time))
             while let first = samples.first, samples.count > 1, first.end < time - 0.075 {
                 samples.removeFirst()
@@ -266,7 +341,8 @@ struct ScrollMotion {
             let sum = samples.reduce(CGPoint.zero) {
                 CGPoint(x: $0.x + $1.delta.x, y: $0.y + $1.delta.y)
             }
-            let duration = last.end - first.start
+            // Don't count normal lift latency, but ease off for a deliberate pause.
+            let duration = max(last.end, time - 0.020) - first.start
             let candidate = CGPoint(x: sum.x / duration, y: sum.y / duration)
             let speed = hypot(candidate.x, candidate.y)
             if speed >= 95 {

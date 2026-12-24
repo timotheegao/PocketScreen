@@ -64,6 +64,7 @@ protocol RemoteSessionClient: AnyObject {
     @discardableResult func apply(_ preferences: SessionPreferences) -> Bool
     func resumeRemoteAudio()
     func releaseAllInput()
+    func detectTextInput(at point: CGPoint) async -> Bool
     func inspectUnlockTarget() async -> UnlockTarget?
     func checkDesktopAfterReturn()
     func clearBackdrop()
@@ -88,6 +89,8 @@ protocol RemoteSessionClient: AnyObject {
 }
 
 extension RemoteSessionClient {
+    func detectTextInput(at point: CGPoint) async -> Bool { false }
+
     var performanceMode: ConnectionPerformanceMode { preferences.performanceMode }
     var displaySizingMode: DisplaySizingMode { preferences.displaySizingMode }
 

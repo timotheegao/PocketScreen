@@ -34,6 +34,11 @@ struct MacHelpView: View {
         NavigationStack {
             List {
                 Section(String(localized: "Getting Started")) { MacSetupSteps() }
+                NavigationLink {
+                    GestureGuide()
+                } label: {
+                    Label("Touch Gestures", systemImage: "hand.draw")
+                }
                 Section(String(localized: "Troubleshooting")) {
                     tip(String(localized: "Can’t find your Mac?"), detail: String(localized: "Make sure your Mac is on, Screen Sharing is enabled, and both devices are on the same Wi-Fi."))
                     tip(String(localized: "Can’t connect away from home?"), detail: String(localized: "Open Tailscale on both devices and make sure they’re online on the same Tailscale network."))
@@ -176,5 +181,36 @@ private struct LicenseTextView: View {
                 .joined(separator: "\n\n")
         }
         return text
+    }
+}
+
+struct GestureGuide: View {
+    var body: some View {
+        List {
+            Section("Direct Touch") {
+                step("hand.tap", "Tap to click. Tap with two fingers to right-click.")
+                step("hand.draw", "Swipe to scroll. Tap to stop. Hold briefly before dragging a window.")
+                step("arrow.up.left.and.arrow.down.right", "Pinch to zoom. Slide two fingers to pan a zoomed desktop.")
+            }
+            Section("Three Fingers") {
+                step("switch.2", "Tap with three fingers or touch the right edge handle to open controls.")
+                step("arrow.left.arrow.right", "Swipe left or right to switch desktops. Swipe up for Mission Control and down for app windows.")
+                Text("These gestures use Control and the arrow keys. Enable the corresponding shortcuts in Mission Control on your Mac.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Keyboard") {
+                step("keyboard", "Drag the keyboard by its handle. Double-tap the handle to reset it.")
+                step("globe", "Use the language key for Pinyin, or tap the keyboard icon for the system input method.")
+                step("text.cursor", "Auto Keyboard looks for a focus ring or a blinking caret after a tap. Open the keyboard from controls if needed.")
+            }
+        }
+        .navigationTitle("Touch Gestures")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func step(_ icon: String, _ text: LocalizedStringKey) -> some View {
+        Label(text, systemImage: icon)
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
     }
 }

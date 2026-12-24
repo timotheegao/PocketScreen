@@ -80,6 +80,7 @@ final class PocketScreenUITests: XCTestCase {
         password.tap()
         password.typeText("fixture")
         app.buttons["password.connect"].tap()
+        openControls(app)
         let capsule = app.buttons["remote.status"]
         XCTAssertTrue(capsule.waitForExistence(timeout: 5))
         capsule.tap()
@@ -97,8 +98,10 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 5), .completed)
         app.buttons["details.apply"].tap()
         app.buttons[copy("完成", "Done")].tap()
+        openControls(app)
         XCTAssertTrue(capsule.waitForExistence(timeout: 5))
-        disconnectFromToolbar(app)
+        app.buttons["remote.hide"].tap()
+        disconnectFromControls(app)
         XCTAssertTrue(app.buttons[copy("hosts.saved.工作室 Mac", "hosts.saved.Studio Mac")].waitForExistence(timeout: 5))
         app.terminate()
         launch(app)
@@ -121,6 +124,7 @@ final class PocketScreenUITests: XCTestCase {
 
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture"]
         launch(app)
+        openControls(app)
         let capsule = app.buttons["remote.status"]
         XCTAssertTrue(capsule.waitForExistence(timeout: 5))
         XCTAssertEqual(capsule.label, copy("高性能", "High Performance"))
@@ -148,6 +152,7 @@ final class PocketScreenUITests: XCTestCase {
         app.buttons[copy("标准兼容模式", "Standard Compatibility")].tap()
         app.buttons["details.apply"].tap()
         app.buttons[copy("完成", "Done")].tap()
+        openControls(app)
         expectation(for: NSPredicate(format: "label == %@", copy("标准", "Standard")), evaluatedWith: capsule)
         waitForExpectations(timeout: 6)
         XCTAssertTrue(app.otherElements["remote.canvas"].exists)
@@ -163,6 +168,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
+        openControls(app)
         app.buttons["remote.status"].tap()
         XCTAssertTrue(app.navigationBars[copy("画面与连接", "Display & Connection")].waitForExistence(timeout: 5))
         app.buttons[copy("完成", "Done")].tap()
@@ -179,14 +185,15 @@ final class PocketScreenUITests: XCTestCase {
         launch(app)
         let canvas = app.otherElements["remote.canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
-        app.buttons["remote.mode"].tap()
+        openControls(app)
         XCTAssertEqual(app.buttons["remote.mode"].label, copy("直接触控", "Direct Touch"))
+        app.buttons["remote.hide"].tap()
         canvas.pinch(withScale: 2.3, velocity: 0.9)
         let center = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         center.tap()
         waitForEvent("pointer:0:", in: app)
         let before = eventLog(app).split(separator: " ").last
-        app.buttons["remote.keyboard"].tap()
+        openSystemKeyboard(app)
         XCTAssertTrue(app.buttons["key.ff1b"].waitForExistence(timeout: 5))
         assertKeyboardLayout(app, canvas: canvas)
         attachScreenshot("Portrait Zoomed Keyboard")
@@ -232,17 +239,20 @@ final class PocketScreenUITests: XCTestCase {
         let canvas = app.otherElements["remote.canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
         attachScreenshot("Remote Desktop")
+        openControls(app)
         let mode = app.buttons["remote.mode"]
-        XCTAssertEqual(mode.label, copy("触控板", "Trackpad"))
-        mode.tap()
         XCTAssertEqual(mode.label, copy("直接触控", "Direct Touch"))
+        app.buttons["remote.hide"].tap()
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.54)).tap()
         waitForEvent("pointer:1:", in: app)
+        openControls(app)
         mode.tap()
+        openControls(app)
         XCTAssertEqual(mode.label, copy("触控板", "Trackpad"))
 
-        let keyboard = app.buttons["remote.keyboard"]
-        keyboard.tap()
+        app.buttons["remote.hide"].tap()
+        openSystemKeyboard(app)
+
         dismissKeyboardIntroduction(app)
         let escape = app.buttons["key.ff1b"]
         XCTAssertTrue(escape.waitForExistence(timeout: 5))
@@ -253,13 +263,14 @@ final class PocketScreenUITests: XCTestCase {
         app.buttons["key.modifier.Option"].tap()
         app.buttons["key.ff09"].tap()
         waitForEvent("down:ffe7 down:ff09 up:ff09 up:ffe7", in: app)
-        keyboard.tap()
+        app.buttons["key.close"].tap()
 
-        app.buttons["remote.unlock"].tap()
+        control("unlock", in: app)
         XCTAssertTrue(app.staticTexts[copy("工作室 Mac · studio", "Studio Mac · studio")].exists)
         attachScreenshot("After Unlock")
         app.buttons["unlock.wake"].tap()
         waitForEvent("wake", in: app)
+        openControls(app)
         mode.tap()
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.58)).tap()
         waitForEvent("wake pointer:1:", in: app)
@@ -280,7 +291,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-long-fill-fixture"]
         launch(app)
-        app.buttons["remote.unlock"].tap()
+        control("unlock", in: app)
         let fill = app.buttons["unlock.fill"]
         fill.tap()
         waitForEvent("down:61 up:61", in: app)
@@ -318,7 +329,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-long-fill-fixture"]
         launch(app)
-        app.buttons["remote.unlock"].tap()
+        control("unlock", in: app)
         let fill = app.buttons["unlock.fill"]
         fill.tap()
         waitForEvent("down:61 up:61", in: app)
@@ -347,7 +358,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
-        app.buttons["remote.keyboard"].tap()
+        openSystemKeyboard(app)
         let canvas = app.otherElements["remote.canvas"]
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
@@ -388,7 +399,9 @@ final class PocketScreenUITests: XCTestCase {
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
         let canvas = app.otherElements["remote.canvas"]
+        openControls(app)
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        app.buttons["remote.mode"].tap()
         canvas.tap(withNumberOfTaps: 1, numberOfTouches: 2)
         waitForEvent("pointer:4:640,416 pointer:0:640,416", in: app)
         canvas.doubleTap()
@@ -422,7 +435,7 @@ final class PocketScreenUITests: XCTestCase {
         attachScreenshot("Landscape Zoom")
         app.typeKey("z", modifierFlags: [])
         waitForEvent("down:7a up:7a", in: app)
-        app.buttons["remote.keyboard"].tap()
+        openSystemKeyboard(app)
         XCTAssertTrue(app.buttons["key.ff1b"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["key.ff53"].isHittable)
         assertKeyboardLayout(app, canvas: canvas)
@@ -430,7 +443,7 @@ final class PocketScreenUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         // XCUI reports rotated presentation-layer bounding boxes during the UIKit animation.
         expectation(for: NSPredicate { _, _ in
-            abs(canvas.frame.width - app.frame.width) < 1 && app.buttons["remote.keyboard"].frame.height <= 45
+            abs(canvas.frame.width - app.frame.width) < 1 && canvas.frame.height > canvas.frame.width
         }, evaluatedWith: nil)
         waitForExpectations(timeout: 5)
         assertKeyboardLayout(app, canvas: canvas)
@@ -498,7 +511,7 @@ final class PocketScreenUITests: XCTestCase {
         app.typeKey("a", modifierFlags: [])
         waitForEvent("down:61 up:61", in: app)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
-        app.buttons["remote.keyboard"].tap()
+        openSystemKeyboard(app)
         XCTAssertTrue(app.buttons["key.ff09"].waitForExistence(timeout: 5))
     }
 
@@ -518,8 +531,9 @@ final class PocketScreenUITests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)],
                                           timeout: 8), .completed)
             let available = canvas.frame
-            XCTAssertLessThan(available.minY - app.frame.minY, 140)
-            XCTAssertLessThan(app.frame.maxY - available.maxY, 48)
+            XCTAssertEqual(available.minY, app.frame.minY, accuracy: 1)
+            XCTAssertEqual(available.maxY, app.frame.maxY, accuracy: 1)
+            openControls(app)
             XCTAssertEqual(capsule.label, copy("高性能", "High Performance"))
             attachScreenshot(portrait ? "Matched Portrait" : "Matched Landscape")
             capsule.tap()
@@ -536,20 +550,20 @@ final class PocketScreenUITests: XCTestCase {
             }
             attachScreenshot(portrait ? "Matched Details Portrait" : "Matched Details Landscape")
             app.buttons[copy("完成", "Done")].tap()
-            app.buttons["remote.keyboard"].tap()
+            openSystemKeyboard(app)
             XCTAssertTrue(app.buttons["key.ff1b"].waitForExistence(timeout: 5))
             assertKeyboardLayout(app, canvas: canvas)
-            XCTAssertLessThan(canvas.frame.height, available.height)
+            XCTAssertEqual(canvas.frame.height, available.height, accuracy: 1)
             XCTAssertEqual(canvas.value as? String, value)
             attachScreenshot(portrait ? "Matched Keyboard Portrait" : "Matched Keyboard Landscape")
             app.buttons["key.ff1b"].tap()
             waitForEvent("down:ff1b up:ff1b", in: app)
-            app.buttons["remote.keyboard"].tap()
-            app.buttons["remote.unlock"].tap()
+            app.buttons["key.close"].tap()
+            control("unlock", in: app)
             XCTAssertTrue(app.buttons["unlock.wake"].waitForExistence(timeout: 5))
-            XCTAssertLessThan(canvas.frame.height, available.height)
+            XCTAssertEqual(canvas.frame.height, available.height, accuracy: 1)
             XCTAssertEqual(canvas.value as? String, value)
-            app.buttons["remote.unlock"].tap()
+            control("unlock", in: app)
         }
     }
 
@@ -620,6 +634,7 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(app.switches["editor.audio"].exists)
         attachScreenshot("After Quick Save Both")
         app.buttons["editor.submit"].tap()
+        openControls(app)
         let status = app.buttons["remote.status"]
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         status.tap()
@@ -629,7 +644,7 @@ final class PocketScreenUITests: XCTestCase {
         reveal(sessionBitrate, in: app)
         XCTAssertEqual(sessionBitrate.value as? String, copy("省流稳定（Constrained）", "Data Saver (Constrained)"))
         app.buttons[copy("完成", "Done")].tap()
-        disconnectFromToolbar(app)
+        disconnectFromControls(app)
 
         let saved = app.buttons["hosts.saved.studio-home.local"]
         XCTAssertTrue(saved.waitForExistence(timeout: 5))
@@ -681,9 +696,13 @@ final class PocketScreenUITests: XCTestCase {
         attachScreenshot("After Password")
         turnOn(remember)
         enter("fixture", into: field)
+        // Wait for SwiftUI to commit the secure field and enable the
+        // confirmation item after the keyboard changes the sheet detent.
+        XCTAssertTrue(connect.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        XCTAssertTrue(connect.wait(for: \.isHittable, toEqual: true, timeout: 5))
         connect.tap()
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
-        disconnectFromToolbar(app)
+        disconnectFromControls(app)
         XCTAssertTrue(host.waitForExistence(timeout: 5))
 
         app.terminate()
@@ -691,7 +710,7 @@ final class PocketScreenUITests: XCTestCase {
         host.tap()
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists)
-        disconnectFromToolbar(app)
+        disconnectFromControls(app)
         let manage = app.buttons[copy("管理工作室 Mac", "Manage Studio Mac")]
         XCTAssertTrue(manage.waitForExistence(timeout: 5))
         manage.tap()
@@ -706,9 +725,10 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-display-fixture", "5k"]
         launch(app)
+        openControls(app)
         let status = app.buttons["remote.status"]
         XCTAssertTrue(status.waitForExistence(timeout: 5))
-        let hide = app.buttons[copy("收起控制栏", "Hide Controls")]
+        let hide = app.buttons["remote.hide"]
         let buttons = [status, app.buttons["remote.audio"], app.buttons["remote.mode"], app.buttons["remote.keyboard"],
                        app.buttons["remote.unlock"], app.buttons[copy("更多操作", "More Actions")], hide]
         for button in buttons {
@@ -719,7 +739,7 @@ final class PocketScreenUITests: XCTestCase {
         hide.tap()
         XCTAssertFalse(app.buttons["remote.keyboard"].exists)
         attachScreenshot("Collapsed Controls")
-        app.buttons[copy("展开控制栏", "Show Controls")].tap()
+        openControls(app)
         XCTAssertTrue(app.buttons["remote.keyboard"].isHittable)
         status.tap()
         let hint = app.staticTexts["details.largeDisplay"]
@@ -733,6 +753,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-audio-fixture", "mutedRouteLost"]
         launch(app)
+        openControls(app)
         let audio = app.buttons["remote.audio"]
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         XCTAssertEqual(audio.label, copy("播放 Mac 音频", "Play Mac Audio"))
@@ -759,6 +780,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]
         launch(app)
+        openControls(app)
         let audio = app.buttons["remote.audio"]
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         audio.tap()
@@ -773,6 +795,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-audio-fixture", "routeLost"]
         launch(app)
+        openControls(app)
         let audio = app.buttons["remote.audio"]
         XCTAssertTrue(audio.waitForExistence(timeout: 5))
         XCTAssertEqual(audio.label, copy("恢复播放 Mac 音频", "Resume Mac Audio"))
@@ -787,6 +810,7 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertFalse(app.buttons["remote.back"].exists)
         attachScreenshot("Display Handoff")
         let highPerformance = copy("高性能", "High Performance")
+        openControls(app)
         XCTAssertTrue(app.buttons["remote.status"].wait(for: \.label, toEqual: highPerformance, timeout: 6))
         XCTAssertEqual(audio.value as? String, copy("正在播放", "Playing"))
         app.typeKey("r", modifierFlags: [])
@@ -801,7 +825,7 @@ final class PocketScreenUITests: XCTestCase {
         let canvas = app.otherElements["remote.canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
         let original = canvas.value as? String
-        app.buttons[copy("更多操作", "More Actions")].tap()
+        control("more", in: app)
         app.buttons[copy("快捷键", "Shortcuts")].tap()
         let close = app.buttons["key.close"]
         XCTAssertTrue(close.waitForExistence(timeout: 5))
@@ -817,7 +841,7 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.exists)
         let escape = app.buttons["key.ff1b"]
         XCTAssertEqual(command.frame.midY, escape.frame.midY, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(close.frame.minY, canvas.frame.maxY - 1)
+        XCTAssertLessThanOrEqual(close.frame.maxY, canvas.frame.maxY + 1)
         attachScreenshot("Shortcuts Landscape")
         close.tap()
         waitForEvent("up:ffeb", in: app)
@@ -835,18 +859,20 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertEqual(unlock.label, copy("使用面容 ID 一键解锁", "Unlock with Face ID"))
         XCTAssertFalse(eventLog(app).contains("auth"))
         attachScreenshot("Locked")
+        openControls(app)
         app.buttons["remote.audio"].tap()
         XCTAssertEqual(app.staticTexts["remote.notice"].label,
                        copy("解锁 Mac 后可恢复播放。", "Audio can resume when your Mac is unlocked."))
         attachScreenshot("Audio Locked")
+        app.buttons["remote.hide"].tap()
         unlock.tap()
         waitForEvent("auth", in: app)
         XCTAssertFalse(eventLog(app).contains("fill"))
         app.buttons["unlock.dismiss"].tap()
         XCTAssertFalse(unlock.exists)
-        app.buttons["remote.unlock"].tap()
+        control("unlock", in: app)
         XCTAssertTrue(app.buttons["unlock.wake"].exists)
-        app.buttons["remote.unlock"].tap()
+        control("unlock", in: app)
         XCTAssertFalse(unlock.exists)
     }
 
@@ -854,7 +880,7 @@ final class PocketScreenUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop", "-disconnect-fixture", "recover"]
         launch(app)
-        app.buttons[copy("更多操作", "More Actions")].tap()
+        control("more", in: app)
         let trigger = app.buttons["fixture.disconnect"]
         XCTAssertTrue(trigger.waitForExistence(timeout: 5))
         trigger.tap()
@@ -862,6 +888,7 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertTrue(reconnect.waitForExistence(timeout: 5))
         attachScreenshot("Disconnected")
         reconnect.tap()
+        openControls(app)
         XCTAssertTrue(app.buttons["remote.keyboard"].waitForExistence(timeout: 5))
         XCTAssertFalse(reconnect.exists)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
@@ -873,7 +900,7 @@ final class PocketScreenUITests: XCTestCase {
         launch(app)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertFalse(eventLog(app).contains("clipboard:send"))
-        app.buttons[copy("更多操作", "More Actions")].tap()
+        control("more", in: app)
         app.buttons["fixture.prepareClipboard"].tap()
         app.buttons["key.groups"].tap()
         app.buttons["key.group.clipboard"].tap()
@@ -918,6 +945,182 @@ final class PocketScreenUITests: XCTestCase {
                                      options: .regularExpression))
         XCTAssertEqual(events.components(separatedBy: "down:ff0d").count, 2)
         attachScreenshot("Unlock Verification")
+    }
+
+    func testAutoKeyboardScrollAndWindowDrag() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-video-fixture", "-match-fixture", "-finder-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForLandscape(app)
+        let initial = canvas.frame
+        let keyboard = app.buttons["floating.close"]
+        let field = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.25))
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.14)).tap()
+        XCTAssertFalse(keyboard.exists)
+        field.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 4))
+        XCTAssertEqual(canvas.frame, initial)
+        for letter in "mac" { app.buttons["floating.key.\(letter)"].tap() }
+        waitForEvent("down:6d up:6d down:61 up:61 down:63 up:63", in: app)
+        attachScreenshot("Touch Search")
+        keyboard.tap()
+        let file = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.56, dy: 0.59))
+        file.press(forDuration: 0.03, thenDragTo: file.withOffset(CGVector(dx: 0, dy: -98)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        waitForEvent("scroll:", in: app)
+        XCTAssertFalse(keyboard.exists)
+        attachScreenshot("Touch Scroll")
+        let title = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.25))
+        title.press(forDuration: 0.34, thenDragTo: title.withOffset(CGVector(dx: 54, dy: 51)))
+        let events = eventLog(app).split(separator: " ")
+        XCTAssertTrue(events.last?.hasPrefix("pointer:0:") == true)
+        XCTAssertGreaterThan(events.filter { $0.hasPrefix("pointer:1:") }.count, 4)
+        XCTAssertFalse(keyboard.exists)
+        attachScreenshot("Touch Drag")
+    }
+
+    func testAutomaticKeyboardAvoidsFieldWithoutOverwritingDraggedPosition() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-match-fixture", "-video-fixture", "-finder-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForLandscape(app)
+        let initial = canvas.frame
+        let field = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.25))
+        let handle = app.descendants(matching: .any)["floating.drag"].firstMatch
+        control("keyboard", in: app)
+        XCTAssertTrue(handle.waitForExistence(timeout: 5))
+        let grip = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.15, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)))
+        let parked = handle.frame.midY
+        // XCUICoordinate.screenPoint is in portrait hardware coordinates.
+        // Keep both measurements in the rotated application's frame.
+        let fieldY = initial.minY + initial.height * 0.25
+        XCTAssertLessThan(parked, fieldY)
+        let close = app.buttons["floating.close"]
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 3))
+        field.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 4))
+        XCTAssertGreaterThan(handle.frame.minY, fieldY + 18)
+        XCTAssertEqual(canvas.frame, initial)
+        close.tap()
+        control("keyboard", in: app)
+        XCTAssertTrue(handle.waitForExistence(timeout: 4))
+        XCTAssertEqual(handle.frame.midY, parked, accuracy: 4)
+        handle.doubleTap()
+        XCTAssertGreaterThan(handle.frame.minY, fieldY + 18)
+    }
+
+    func testMovingHandleAndDisablingAutomaticKeyboardDoNotSendInput() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-match-fixture", "-finder-fixture"]
+        launch(app)
+        let edge = app.buttons["remote.controls"]
+        XCTAssertTrue(edge.waitForExistence(timeout: 6))
+        let original = edge.frame.midY
+        let start = edge.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.24, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 85)))
+        XCTAssertTrue(edge.isHittable)
+        XCTAssertFalse(app.buttons["remote.status"].exists)
+        XCTAssertEqual(edge.frame.midY, original + 85, accuracy: 10)
+        control("automatic", in: app)
+        XCTAssertFalse(app.buttons["remote.automatic"].isSelected)
+        app.buttons["remote.hide"].tap()
+        XCTAssertEqual(eventLog(app), "ready")
+        let canvas = app.otherElements["remote.canvas"]
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.25)).tap()
+        waitForEvent("pointer:0:", in: app)
+        XCTAssertFalse(app.buttons["floating.close"].exists)
+        control("automatic", in: app)
+        XCTAssertTrue(app.buttons["remote.automatic"].isSelected)
+    }
+
+    func testImmersiveControlsAndMacDesktopShortcuts() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-match-fixture", "-video-fixture", "-finder-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCTAssertEqual(canvas.frame.height, app.frame.height, accuracy: 1)
+        XCTAssertEqual(canvas.frame.width, app.frame.width, accuracy: 1)
+        XCTAssertFalse(app.buttons["remote.status"].exists)
+        canvas.tap(withNumberOfTaps: 1, numberOfTouches: 3)
+        XCTAssertTrue(app.buttons["remote.status"].waitForExistence(timeout: 4))
+        attachScreenshot("Touch Controls")
+        XCTAssertEqual(eventLog(app), "ready")
+        app.buttons["remote.mission"].tap()
+        waitForEvent("down:ffe3 down:ff52 up:ff52 up:ffe3", in: app)
+        for (button, arrow) in [("previous", "ff51"), ("next", "ff53")] {
+            control(button, in: app)
+            waitForEvent("down:ffe3 down:\(arrow) up:\(arrow) up:ffe3", in: app)
+        }
+        XCTAssertFalse(eventLog(app).contains("pointer:"))
+        XCTAssertFalse(app.buttons["remote.status"].exists)
+    }
+
+    func testFloatingKeyboardDragChineseShortcutAndRotation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-match-fixture", "-video-fixture", "-finder-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForLandscape(app)
+        let geometry = canvas.frame
+        let resolution = canvas.value as? String
+        attachScreenshot("Touch Desktop")
+        control("keyboard", in: app)
+        let handle = app.descendants(matching: .any)["floating.drag"].firstMatch
+        XCTAssertTrue(handle.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertEqual(canvas.frame, geometry)
+        XCTAssertEqual(canvas.value as? String, resolution)
+        attachScreenshot("Touch Keyboard")
+        let initial = handle.frame.midY
+        let grip = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.15, thenDragTo: grip.withOffset(CGVector(dx: -88, dy: -120)))
+        XCTAssertLessThan(handle.frame.midY, initial - 65)
+        XCTAssertEqual(eventLog(app), "ready")
+        app.buttons["floating.modifier.Command"].tap()
+        app.buttons["floating.key.a"].tap()
+        waitForEvent("down:ffeb down:61 up:61 up:ffeb", in: app)
+        let prior = eventLog(app)
+        app.buttons["floating.modifier.Command"].tap()
+        app.buttons["floating.language"].tap()
+        app.buttons["floating.key.n"].tap()
+        app.buttons["floating.delete"].press(forDuration: 0.9)
+        XCTAssertEqual(eventLog(app), prior)
+        for letter in "nihao" { app.buttons["floating.key.\(letter)"].tap() }
+        let first = app.buttons["floating.candidate.0"]
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertEqual(first.label, "你好")
+        XCTAssertEqual(eventLog(app), prior)
+        attachScreenshot("Touch Pinyin")
+        first.tap()
+        waitForEvent("down:1004f60 up:1004f60 down:100597d up:100597d", in: app)
+        XCUIDevice.shared.orientation = .portrait
+        let close = app.buttons["floating.close"]
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.frame.contains(close.frame))
+        XCTAssertEqual(canvas.frame.height, app.frame.height, accuracy: 1)
+        attachScreenshot("Touch Portrait")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 3))
+    }
+
+    private func waitForLandscape(_ app: XCUIApplication) {
+        let canvas = app.otherElements["remote.canvas"]
+        let settled = NSPredicate { _, _ in
+            canvas.frame.width > canvas.frame.height && abs(canvas.frame.width - app.frame.width) < 1
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)],
+                                      timeout: 6), .completed)
     }
 
     private var testLanguage: String {
@@ -975,8 +1178,27 @@ final class PocketScreenUITests: XCTestCase {
         app.descendants(matching: .any)["details.\(id)"].firstMatch.value as? String
     }
 
-    private func disconnectFromToolbar(_ app: XCUIApplication) {
-        app.buttons[copy("更多操作", "More Actions")].tap()
+    private func openControls(_ app: XCUIApplication) {
+        let edge = app.buttons["remote.controls"]
+        XCTAssertTrue(edge.waitForExistence(timeout: 6))
+        edge.tap()
+        XCTAssertTrue(app.buttons["remote.status"].waitForExistence(timeout: 4))
+    }
+
+    private func control(_ name: String, in app: XCUIApplication) {
+        openControls(app)
+        app.buttons["remote.\(name)"].tap()
+    }
+
+    private func openSystemKeyboard(_ app: XCUIApplication) {
+        control("keyboard", in: app)
+        let system = app.buttons["floating.system"]
+        XCTAssertTrue(system.waitForExistence(timeout: 4))
+        system.tap()
+    }
+
+    private func disconnectFromControls(_ app: XCUIApplication) {
+        control("more", in: app)
         app.buttons[copy("断开连接", "Disconnect")].tap()
     }
 
@@ -1009,11 +1231,11 @@ final class PocketScreenUITests: XCTestCase {
 
     private func assertKeyboardLayout(_ app: XCUIApplication, canvas: XCUIElement) {
         let escape = app.buttons["key.ff1b"]
-        let topBar = app.buttons["remote.keyboard"]
+        XCTAssertEqual(canvas.frame.height, app.frame.height, accuracy: 1)
         XCTAssertGreaterThan(canvas.frame.height, 0)
-        XCTAssertGreaterThanOrEqual(canvas.frame.minY + 1, topBar.frame.maxY)
+        XCTAssertEqual(canvas.frame.width, app.frame.width, accuracy: 1)
         let shift = app.buttons["key.modifier.Shift"]
-        XCTAssertLessThanOrEqual(canvas.frame.maxY, min(shift.frame.minY, escape.frame.minY) + 1)
+        XCTAssertGreaterThanOrEqual(canvas.frame.maxY, max(shift.frame.maxY, escape.frame.maxY) - 1)
         let q = app.keyboards.keys["q"]
         if q.exists {
             XCTAssertLessThanOrEqual(max(shift.frame.maxY, escape.frame.maxY), q.frame.minY + 1)

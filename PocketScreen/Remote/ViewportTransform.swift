@@ -2,6 +2,11 @@ import CoreGraphics
 
 struct ViewportTransform: Equatable {
     var pixelStep: CGFloat = 1
+    var fillsScreen = false
+    // A matched desktop can differ by a few pixels due to codec alignment. Recompute
+    // its cover scale when the *server* catches up with a local rotation. Only
+    // a user pinch/pan should pin a magnified view across subsequent resizes.
+    private var userAdjusted = false
     var viewport: CGSize { didSet { clampPan() } }
     var framebuffer: CGSize {
         didSet {
@@ -9,7 +14,9 @@ struct ViewportTransform: Equatable {
             // Keep the same relative desktop location once those new pixels arrive.
             let oldScale = oldValue.width > 0 && oldValue.height > 0
                 ? min(viewport.width / oldValue.width, viewport.height / oldValue.height) * zoom : 0
-            if oldScale > 0, zoom > 1, framebuffer.width > 0, framebuffer.height > 0 {
+            if fillsScreen && !userAdjusted {
+                reset()
+            } else if oldScale > 0, zoom > 1, framebuffer.width > 0, framebuffer.height > 0 {
                 let center = resizeAnchor?.pixel ?? CGPoint(x: oldValue.width / 2 - pan.x / oldScale,
                                                             y: oldValue.height / 2 - pan.y / oldScale)
                 let pixel = CGPoint(x: center.x * framebuffer.width / oldValue.width,
@@ -72,6 +79,12 @@ struct ViewportTransform: Equatable {
     mutating func resize(to size: CGSize, unoccluded: CGSize? = nil) {
         guard viewport != size || unoccludedViewport != unoccluded,
               size.width > 0, size.height > 0 else { return }
+        if fillsScreen && !userAdjusted {
+            viewport = size
+            unoccludedViewport = unoccluded
+            reset()
+            return
+        }
         if resizeAnchor == nil, zoom > 1, scale > 0 {
             let center = CGPoint(x: viewport.width / 2, y: viewport.height / 2)
             resizeAnchor = ResizeAnchor(pixel: framebufferPoint(center), scale: scale)
@@ -91,6 +104,7 @@ struct ViewportTransform: Equatable {
     mutating func magnify(by multiplier: CGFloat, from anchor: CGPoint, to destination: CGPoint) {
         guard scale > 0, multiplier.isFinite else { return }
         resizeAnchor = nil
+        userAdjusted = true
         let pixel = framebufferPoint(anchor)
         let oldPosition = screenPoint(pixel)
         zoom = min(max(zoom * multiplier, 1), maximumZoom)
@@ -100,6 +114,7 @@ struct ViewportTransform: Equatable {
 
     mutating func translate(by delta: CGPoint) {
         resizeAnchor = nil
+        userAdjusted = true
         pan.x += delta.x
         pan.y += delta.y
         clampPan()
@@ -107,8 +122,11 @@ struct ViewportTransform: Equatable {
 
     mutating func reset() {
         resizeAnchor = nil
-        zoom = 1
+        userAdjusted = false
         pan = .zero
+        guard fillsScreen, fitScale > 0 else { zoom = 1; return }
+        let cover = max(viewport.width / framebuffer.width, viewport.height / framebuffer.height)
+        zoom = min(maximumZoom, cover / fitScale)
     }
 
     private mutating func align(_ pixel: CGPoint, to position: CGPoint) {

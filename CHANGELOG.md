@@ -2,6 +2,14 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.4 · Build 19
+
+- Present an edge-to-edge touch desktop with floating controls, local tap feedback and a pointer for indirect input.
+- Scroll with one finger, hold to move a window and use three fingers for Spaces, Mission Control or app windows.
+- Type with a draggable translucent keyboard, offline Pinyin, Mac modifiers and an optional system input method. Opening a keyboard keeps the desktop size unchanged.
+- Look for field focus locally after direct taps. Auto Keyboard can be disabled from the controls.
+- Preserve the Build 18 session, media, audio, reconnect, clipboard and unlock paths, including subsequent lock evidence fixes.
+
 ## 1.3 · Build 15
 
 - Refresh the entire Standard desktop once after a display resize so that static areas and fine details appear correctly after rotation or a window size change.

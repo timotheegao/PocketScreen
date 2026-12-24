@@ -354,6 +354,32 @@ struct LoopbackRFBIntegrationTests {
         #expect(Array(events.suffix(2)) == [.pointer(1, 20, 16), .pointer(0, 20, 16)])
     }
 
+    @Test func touchDesktopShortcutsAndSelectedPinyinAreOrderedOnTheWire() async throws {
+        let (server, client, profile) = try configuredSession()
+        defer { client.disconnect() }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady }
+        let keyboard = RemoteKeyboard(client: client)
+        let index = await PinyinIndex.shared.value
+        var composer = PinyinComposer()
+        for letter in "nihao" { composer.append(letter) }
+        keyboard.desktopShortcut(.controls)
+        let candidate = try #require(index.candidates(for: composer.draft).first)
+        let selected = composer.select(candidate)
+        let text = try #require(selected)
+        keyboard.desktopShortcut(.nextSpace)
+        keyboard.desktopShortcut(.missionControl)
+        keyboard.commit(text)
+        await keyboard.waitForIdle()
+        await client.flushInput()
+        try await waitUntil { server.observedInputs.last == .key(false, 0x100597d) }
+        #expect(server.observedInputs.filter { if case .key = $0 { true } else { false } } == [
+            .key(true, 0xffe3), .key(true, 0xff53), .key(false, 0xff53), .key(false, 0xffe3),
+            .key(true, 0xffe3), .key(true, 0xff52), .key(false, 0xff52), .key(false, 0xffe3),
+            .key(true, 0x1004f60), .key(false, 0x1004f60), .key(true, 0x100597d), .key(false, 0x100597d)
+        ])
+    }
+
     @Test func disconnectDuringUnlockDoesNotSendRemainingCharacters() async throws {
         let (server, client, profile) = try configuredSession()
         try await client.connect(to: profile) { "fixture" }
@@ -891,7 +917,11 @@ extension LoopbackRFBIntegrationTests {
             var next = client.preferences
             next.bandwidthPreference = preference
             try #require(client.apply(next))
-            try await waitUntil { client.isInputReady && server.autoUpdateCount == previous + 1 }
+            // The wire can be ready one main-actor turn before the presentation
+            // observer publishes the active media status for the new connection.
+            try await waitUntil {
+                client.isInputReady && server.autoUpdateCount == previous + 1 && client.mediaStatus.active != nil
+            }
             #expect(client.mediaStatus.active == (preference == .full ? .full : .constrained))
             #expect(server.advertisedEncodings.last?.contains(preference == .full ? -23 : -27) == true)
         }

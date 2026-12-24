@@ -252,3 +252,30 @@ extension ViewportTransformTests {
         #expect(cursor.animation(forKey: "correction") == nil)
     }
 }
+
+extension ViewportTransformTests {
+    @Test func immersiveRotationRetargetsWhenTheRemoteResizeArrives() {
+        let landscape = CGSize(width: 1210, height: 834)
+        let portrait = CGSize(width: 834, height: 1210)
+        var transform = ViewportTransform(viewport: landscape, framebuffer: CGSize(width: 2416, height: 1664))
+        transform.fillsScreen = true
+        transform.reset()
+        for size in [portrait, landscape] {
+            transform.resize(to: size)
+            #expect(transform.frame.width >= size.width - 0.01 && transform.frame.height >= size.height - 0.01)
+            transform.framebuffer = size == portrait ? CGSize(width: 1664, height: 2416) : CGSize(width: 2416, height: 1664)
+            #expect(transform.zoom < 1.01)
+            #expect(transform.pan == .zero)
+            let tap = CGPoint(x: 35, y: 42)
+            let mapped = transform.screenPoint(transform.framebufferPoint(tap))
+            #expect(abs(tap.x - mapped.x) < 0.001 && abs(tap.y - mapped.y) < 0.001)
+        }
+        transform.magnify(by: 2, around: CGPoint(x: 610, y: 450))
+        transform.resize(to: portrait)
+        transform.framebuffer = CGSize(width: 1664, height: 2416)
+        #expect(transform.zoom > 1.5)
+        transform.fillsScreen = false
+        transform.reset()
+        #expect(transform.zoom == 1)
+    }
+}

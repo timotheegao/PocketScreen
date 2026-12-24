@@ -138,6 +138,19 @@ final class RemoteKeyboard {
         return true
     }
 
+    func desktopShortcut(_ gesture: DesktopGesture) {
+        guard !client.lockSignal.isLocked else { return }
+        let arrow: UInt32
+        switch gesture {
+        case .previousSpace: arrow = 0xff51
+        case .missionControl: arrow = 0xff52
+        case .nextSpace: arrow = 0xff53
+        case .appWindows: arrow = 0xff54
+        case .controls: return
+        }
+        chord(arrow, modifiers: [.control])
+    }
+
     func spotlight() { chord(32, modifiers: [.command]) }
 
     func hardwareDown(usage: UInt32, symbol: UInt32, flags: UIKeyModifierFlags) {

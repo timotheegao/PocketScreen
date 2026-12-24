@@ -602,6 +602,39 @@ final class RootshellSessionClient: RemoteSessionClient {
         if let session { releaseInput(session) }
     }
 
+    func detectTextInput(at point: CGPoint) async -> Bool {
+        guard let active = session, CGRect(origin: .zero, size: framebufferSize).contains(point) else { return false }
+        let generation = attemptGeneration
+        let geometry = presentation
+        let context = inputContext
+        func valid() -> Bool {
+            !Task.isCancelled && session === active && generation == attemptGeneration && geometry == presentation
+                && pageAttached && isInputReady && context == inputContext && context.isKeyWindow
+                && !context.hasBlockingPresentation && !context.isSensitive && !lockSignal.isLocked
+                && !lockIndicated && reportsLoginWindow != true && !active.loginPasswordPromptPending
+        }
+
+        // The wire protocol doesn't report text focus. Limit inspection to one tap,
+        // ending after the first visible change or one caret blink interval.
+        let start = ContinuousClock.now
+        var previous: TextFocusSample?
+        for delay in [0, 105, 260, 605, 940] {
+            if delay > 0 {
+                do { try await Task.sleep(until: start + .milliseconds(delay), clock: .continuous) }
+                catch { return false }
+            }
+            guard valid() else { return false }
+            let nearby = remotePointer.map { hypot($0.x - point.x, $0.y - point.y) < 8 } ?? true
+            let beam = nearby && TextFocusSample.isTextCursor(cursor)
+            guard let sample = await TextFocusSample.read(DisconnectBackdrop(session: active, presentation: geometry),
+                                                          at: point, previous: previous, textCursor: beam),
+                  valid() else { return false }
+            if delay > 0 && sample.focused { return true }
+            previous = sample
+        }
+        return false
+    }
+
     func inspectUnlockTarget() async -> UnlockTarget? {
         guard !inspectingUnlock, let active = session, isInputReady, lockSignal.state == .locked,
               let pixels = DisconnectBackdrop(session: active, presentation: presentation) else { return nil }

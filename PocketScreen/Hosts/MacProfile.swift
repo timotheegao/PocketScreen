@@ -94,7 +94,18 @@ struct MacProfile: Codable, Identifiable, Equatable, Sendable {
     var tailscalePort: UInt16 = 5900
     var routePreference: RoutePreference = .auto
     var securityPreference: SecurityMethodPreference = .auto
-    var preferredInputMode: InputMode = .trackpad
+    var preferredInputMode: InputMode = .directTouch
+    // Older builds wrote "trackpad" even when the user had never chosen a
+    // mode. Preserve that preference for older clients. The new desktop starts
+    // in direct touch until a default is explicitly selected in its editor.
+    private var hasDesktopInputChoice: Bool?
+    var desktopInputMode: InputMode {
+        get { hasDesktopInputChoice == true ? preferredInputMode : .directTouch }
+        set {
+            preferredInputMode = newValue
+            hasDesktopInputChoice = true
+        }
+    }
     var performanceMode: ConnectionPerformanceMode = .autoHighPerformance
     var displaySizingMode: DisplaySizingMode = .matchClient
     var playRemoteAudio = false
@@ -123,6 +134,7 @@ struct MacProfile: Codable, Identifiable, Equatable, Sendable {
         routePreference = try values.decode(RoutePreference.self, forKey: .routePreference)
         securityPreference = try values.decode(SecurityMethodPreference.self, forKey: .securityPreference)
         preferredInputMode = try values.decode(InputMode.self, forKey: .preferredInputMode)
+        hasDesktopInputChoice = try values.decodeIfPresent(Bool.self, forKey: .hasDesktopInputChoice)
         rememberPassword = try values.decode(Bool.self, forKey: .rememberPassword)
         lastConnectedAt = try values.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         lastRouteKind = try values.decodeIfPresent(RouteKind.self, forKey: .lastRouteKind)

@@ -8,9 +8,12 @@ struct RemoteCanvasView: UIViewRepresentable {
     let mode: InputMode
     let resetCounter: Int
     let allowsInput: Bool
-    let coveredBelow: Bool
+    var coveredBelow = false
     let fillingPassword: Bool
     let onInteraction: () -> Void
+    var onDesktopGesture: (DesktopGesture) -> Void = { _ in }
+    var onDirectClick: (CGPoint, CGPoint) -> Void = { _, _ in }
+    var fillsScreen = true
 
     func makeUIView(context: Context) -> RemoteCanvas {
         RemoteCanvas(client: client)
@@ -19,7 +22,9 @@ struct RemoteCanvasView: UIViewRepresentable {
     func updateUIView(_ view: RemoteCanvas, context: Context) {
         view.configure(size: presentation.region.size, mode: mode, resetCounter: resetCounter,
                        allowsInput: allowsInput, generation: generation, coveredBelow: coveredBelow,
-                       fillingPassword: fillingPassword, onInteraction: onInteraction)
+                       fillingPassword: fillingPassword, fillsScreen: fillsScreen,
+                       onDesktopGesture: onDesktopGesture, onDirectClick: onDirectClick,
+                       onInteraction: onInteraction)
     }
 
     static func dismantleUIView(_ view: RemoteCanvas, coordinator: Void) {
@@ -47,6 +52,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     private var inputLink: UIUpdateLink?
     private var lastTick: CFTimeInterval?
     private var scrollTarget = CGPoint.zero
+    private var scrollFactor: CGFloat = 1
     private var mode = InputMode.trackpad
     private var resetCounter = 0
     private var heldMask: UInt8 = 0
@@ -61,12 +67,17 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     private var hovering = false
     private var mouseScrolling = false
     private var onInteraction: () -> Void = {}
+    private var onDesktopGesture: (DesktopGesture) -> Void = { _ in }
+    private var onDirectClick: (CGPoint, CGPoint) -> Void = { _, _ in }
     private var allowsInput = false
 
     private lazy var wheel = UIPanGestureRecognizer(target: self, action: #selector(mouseWheel(_:)))
+    private lazy var feedback = UIImpactFeedbackGenerator(style: .light, view: self)
     private var coveredBelow = false
     private var fillingPassword = false
     private var contactObserver: TouchDownObserver?
+
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
     init(client: any RemoteSessionClient) {
         self.client = client
@@ -93,6 +104,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         tapLayer.shadowRadius = 2
 
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(mouseHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         hover.cancelsTouchesInView = false
         addGestureRecognizer(hover)
         addInteraction(UIPointerInteraction(delegate: self))
@@ -129,6 +141,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     func configure(size: CGSize, mode: InputMode, resetCounter: Int, allowsInput: Bool,
                    generation: UInt64 = 0, coveredBelow: Bool = false, fillingPassword: Bool = false,
+                   fillsScreen: Bool = false,
+                   onDesktopGesture: @escaping (DesktopGesture) -> Void = { _ in },
+                   onDirectClick: @escaping (CGPoint, CGPoint) -> Void = { _, _ in },
                    onInteraction: @escaping () -> Void) {
         if !attached {
             attached = true
@@ -146,11 +161,15 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         self.coveredBelow = coveredBelow
         self.fillingPassword = fillingPassword
         self.onInteraction = onInteraction
+        self.onDesktopGesture = onDesktopGesture
+        self.onDirectClick = onDirectClick
         if motion.generation != generation {
             suspendInput(send: false)
             prediction = CursorPrediction()
             motion.setGeneration(generation)
-        } else if self.mode != mode || (self.allowsInput && !allowsInput) {
+        } else if self.mode != mode || (self.allowsInput && !allowsInput)
+                    || viewportTransform.framebuffer != size || self.resetCounter != resetCounter
+                    || viewportTransform.fillsScreen != fillsScreen {
             suspendInput()
         }
         reconcileDisplayLink()
@@ -205,8 +224,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             pointer = viewportTransform.clampedPixel(pointer)
             geometryChanged = true
         }
-        if self.resetCounter != resetCounter {
+        if self.resetCounter != resetCounter || viewportTransform.fillsScreen != fillsScreen {
             self.resetCounter = resetCounter
+            viewportTransform.fillsScreen = fillsScreen
             viewportTransform.reset()
             edgeVelocity = .zero
             reconcileDisplayLink()
@@ -218,15 +238,17 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if viewportTransform.viewport != .zero, viewportTransform.viewport != bounds.size {
+            // Never turn coordinates from before rotation into a click after it.
+            suspendInput()
+        }
         let unoccluded: CGSize?
         if attached, let window, frameLayer == nil || frameLayer?.superlayer === surface {
-            let canvas = convert(bounds, to: window)
-            let safe = window.safeAreaLayoutGuide.layoutFrame
-            // UIKit can still be animating a docked keyboard after the toolbar dismisses it.
-            let keyboardTop = window.keyboardLayoutGuide.layoutFrame.minY
-            let keyboardClipsCanvas = keyboardTop < safe.maxY - 1 && canvas.maxY <= keyboardTop + 1
-            let size = MatchClientViewport.size(canvas: canvas, safeWindow: safe,
-                                                coveredBelow: coveredBelow || keyboardClipsCanvas)
+            // The client canvas extends behind the system insets. Floating
+            // overlays never participate in remote display negotiation.
+            let size = coveredBelow
+                ? MatchClientViewport.size(canvas: convert(bounds, to: window), safeWindow: window.bounds, coveredBelow: true)
+                : bounds.size
             unoccluded = size
             client.updateViewport(size, scene: window.windowScene)
         } else {
@@ -331,7 +353,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         CATransaction.setDisableActions(true)
         cursorLayer.position = viewportTransform.screenPoint(pointer)
         cursorLayer.isHidden = frameLayer == nil || viewportTransform.scale <= 0 || cursor.hidden || !client.isInputReady
-            || (mode == .directTouch && !hovering && cursor.image == nil && cursor.shape == nil)
+            || (mode == .directTouch && !hovering)
         CATransaction.commit()
     }
 
@@ -339,10 +361,18 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tapLayer.position = location
+        if !UIAccessibility.isReduceMotionEnabled {
+            let expansion = CABasicAnimation(keyPath: "transform.scale")
+            expansion.fromValue = 0.75
+            expansion.toValue = 1.7
+            expansion.duration = 0.22
+            expansion.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            tapLayer.add(expansion, forKey: "pulse")
+        }
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0.82
         fade.toValue = 0
-        fade.duration = 0.24
+        fade.duration = 0.22
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         tapLayer.add(fade, forKey: "tap")
         CATransaction.commit()
@@ -355,6 +385,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         inputLink?.isEnabled = false
         inputLink = nil
         suspendInput()
+        onInteraction = {}
+        onDesktopGesture = { _ in }
+        onDirectClick = { _, _ in }
         touchesInOrder.removeAll()
         ignoresCurrentContacts = false
         detachFramebuffer()
@@ -419,6 +452,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             return
         }
         // Stop coasting on contact, before waiting to classify the new gesture.
+        let stoppingMomentum = mode == .directTouch && scroll.shouldBrakeOnTap
         interruptCoast()
         if mouseScrolling {
             let ending = scroll.cancel()
@@ -430,22 +464,28 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         let points = touchLocations
         if touch.type == .indirectPointer {
             if wasEmpty, viewportTransform.frame.contains(points[0]) {
+                hovering = true
                 pointer = viewportTransform.framebufferPoint(points[0])
                 heldMask = event?.buttonMask.contains(.secondary) == true ? 4 : 1
                 sendPointer(mask: heldMask)
             }
         } else {
-            hovering = false
-            let actions = motion.touchDown(points, at: touch.timestamp)
+            if hovering {
+                hovering = false
+                updateCursorPosition()
+            }
+            let actions = motion.touchDown(points, at: touch.timestamp, stoppingMomentum: stoppingMomentum,
+                                           pansViewport: viewportTransform.zoom > 1.02)
             handle(actions)
-            if wasEmpty && points.count == 1 {
+            if wasEmpty && motion.canHold {
                 trackpad.begin(at: points[0], time: touch.timestamp)
                 let generation = motion.generation
+                let delay = TouchMotion.holdDuration(for: mode)
                 holdTask = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(TouchMotion.holdDuration))
+                    try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled, let self, self.ready, self.motion.generation == generation else { return }
                     let time = ProcessInfo.processInfo.systemUptime
-                    let actions = self.motion.hold(at: time)
+                    let actions = self.motion.hold(at: time, mode: self.mode)
                     if !actions.isEmpty, let point = self.touchLocations.first {
                         self.trackpad.begin(at: point, time: time)
                     }
@@ -465,7 +505,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             sendPointer(mask: heldMask, motion: true)
             return
         }
-        if mode == .trackpad, touchesInOrder.count == 1, let samples = event?.coalescedTouches(for: touch) {
+        if touchesInOrder.count == 1, let samples = event?.coalescedTouches(for: touch), !samples.isEmpty {
             for sample in samples {
                 processTouchMove([sample.location(in: self)], at: sample.timestamp)
             }
@@ -484,6 +524,11 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         guard ready, !ignored, let touch = touches.first else { return }
         holdTask?.cancel()
         if touch.type == .indirectPointer {
+            let lastPoint = viewportTransform.framebufferPoint(touch.location(in: self))
+            if heldMask != 0, pointer != lastPoint {
+                pointer = lastPoint
+                sendPointer(mask: heldMask, motion: true)
+            }
             finishTouch([.dragEnded])
         } else {
             let actions = motion.touchUp(points, remaining: touchLocations, at: touches.map(\.timestamp).max() ?? touch.timestamp,
@@ -521,6 +566,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 }
                 sendPointer(mask: mask)
                 sendPointer(mask: 0)
+                if mode == .directTouch, mask == 1, ready {
+                    onDirectClick(pointer, convert(location, to: window))
+                }
             case .dragBegan(let location):
                 if mode == .directTouch {
                     guard viewportTransform.frame.contains(location) else { continue }
@@ -529,6 +577,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 showTap(at: viewportTransform.screenPoint(pointer))
                 heldMask = 1
                 sendPointer(mask: heldMask)
+                if mode == .directTouch { feedback.impactOccurred(at: location) }
             case .dragEnded:
                 releaseDrag()
             case .trackpadBegan(let point, let timestamp):
@@ -548,10 +597,11 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                     } else {
                         pointer = viewportTransform.clampedPixel(destination)
                     }
-                    updateEdgeVelocity()
                 }
+                updateEdgeVelocity()
                 sendPointer(mask: heldMask, motion: true)
             case .scrollBegan(let at, let delta, let time):
+                if mode == .directTouch && !viewportTransform.frame.contains(at) { continue }
                 let target = mode == .directTouch ? viewportTransform.framebufferPoint(at) : pointer
                 beginScroll(at: target, delta: delta, time: time)
             case .scrollChanged(let delta, let time):
@@ -565,6 +615,10 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             case .viewport(let from, let to, let multiplier):
                 viewportTransform.magnify(by: multiplier, from: from, to: to)
                 layoutSurface()
+            case .desktop(let gesture):
+                guard ready, !fillingPassword else { continue }
+                if gesture == .controls || !client.lockSignal.isLocked { feedback.impactOccurred() }
+                onDesktopGesture(gesture)
             }
         }
     }
@@ -608,30 +662,48 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     private func beginScroll(at target: CGPoint, delta: CGPoint, time: TimeInterval) {
         flushMotion()
-        prediction.sent(target, at: CACurrentMediaTime())
+        prediction.sent(client.presentation.echo(target), at: CACurrentMediaTime())
         pointer = target
         scrollTarget = target
+        scrollFactor = directScrollFactor()
         let sample = scroll.begin(delta, at: time)
         emit([sample])
         updateCursorPosition()
     }
 
+    /// Apple scroll events carry desktop points. Only assume a Retina density
+    /// if the Mac actually delivered the requested virtual display.
+    private func directScrollFactor() -> CGFloat {
+        guard mode == .directTouch, !mouseScrolling, client.displaySizingMode == .matchClient,
+              viewportTransform.scale > 0 else { return 1 }
+        let media = client.mediaStatus
+        let constrained = (media.active ?? media.resolved) == .constrained
+        let video = client.presentation.path == .video
+        guard let target = MatchClientViewport.target(for: bounds.size, isPad: traitCollection.userInterfaceIdiom == .pad,
+                                                      constrainedFramebuffer: constrained && !video,
+                                                      constrainedVideo: constrained && video),
+              CGFloat(target.pixelWidth) == viewportTransform.framebuffer.width,
+              CGFloat(target.pixelHeight) == viewportTransform.framebuffer.height else { return 1 }
+        return CGFloat(target.pointWidth) / viewportTransform.frame.width
+    }
+
     private func emit(_ events: [ScrollMotion.Event]) {
         for event in events {
+            let delta = CGPoint(x: event.delta.x * scrollFactor, y: event.delta.y * scrollFactor)
             if event.phase == .changed {
                 let old = pendingScroll ?? .zero
-                pendingScroll = CGPoint(x: old.x + event.delta.x, y: old.y + event.delta.y)
+                pendingScroll = CGPoint(x: old.x + delta.x, y: old.y + delta.y)
                 inputLink?.requiresContinuousUpdates = true
                 continue
             }
             flushMotion()
-            client.scroll(at: scrollTarget, delta: event.delta, phase: event.phase,
+            client.scroll(at: scrollTarget, delta: delta, phase: event.phase,
                           momentum: event.momentum, movePointer: event.movePointer)
         }
     }
 
     private func updateEdgeVelocity() {
-        guard viewportTransform.zoom > 1, motion.followsPointer else {
+        guard viewportTransform.zoom > 1.02, motion.followsPointer else {
             edgeVelocity = .zero
             return
         }
@@ -657,10 +729,12 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     private func reconcileDisplayLink() {
         if scroll.isCoasting || fillingPassword {
             if contactObserver == nil, let window {
-                let observer = TouchDownObserver { [weak self] in
+                let observer = TouchDownObserver { [weak self] view in
                     guard let self else { return }
                     if self.fillingPassword { self.onInteraction() }
-                    self.interruptCoast()
+                    // The canvas consumes a braking tap itself. A contact on
+                    // any overlay should still stop momentum immediately.
+                    if view !== self { self.interruptCoast() }
                 }
                 contactObserver = observer
                 window.addGestureRecognizer(observer)
@@ -747,13 +821,16 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         recognizer.setTranslation(.zero, in: self)
         switch recognizer.state {
         case .began:
+            let location = recognizer.location(in: self)
+            guard viewportTransform.frame.contains(location) else { return }
             let wasSensitive = fillingPassword
             onInteraction()
             if wasSensitive { return }
             let ending = scroll.cancel()
             emit(ending)
+            hovering = true
             mouseScrolling = true
-            beginScroll(at: viewportTransform.framebufferPoint(recognizer.location(in: self)), delta: delta, time: now)
+            beginScroll(at: viewportTransform.framebufferPoint(location), delta: delta, time: now)
         case .changed where mouseScrolling:
             if let sample = scroll.change(delta, at: now) { emit([sample]) }
         case .ended, .cancelled, .failed:
@@ -782,9 +859,9 @@ private final class DisplayLinkDriver: NSObject {
 
 /// Observe the next contact anywhere in the canvas window, including its toolbar.
 private final class TouchDownObserver: UIGestureRecognizer {
-    private let onDown: () -> Void
+    private let onDown: (UIView?) -> Void
 
-    init(onDown: @escaping () -> Void) {
+    init(onDown: @escaping (UIView?) -> Void) {
         self.onDown = onDown
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
@@ -794,6 +871,6 @@ private final class TouchDownObserver: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         state = .failed
-        onDown()
+        onDown(touches.first?.view)
     }
 }

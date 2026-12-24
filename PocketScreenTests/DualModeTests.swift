@@ -373,3 +373,17 @@ extension DualModeTests {
         #expect(!surface.isInUse)
     }
 }
+
+extension DualModeTests {
+    @Test func immersiveDefaultPreservesLegacyControlsAndHonorsNewChoices() throws {
+        var profile = MacProfile(name: "Studio")
+        profile.preferredInputMode = .trackpad
+        var decoded = try JSONDecoder().decode(MacProfile.self, from: JSONEncoder().encode(profile))
+        #expect(decoded.preferredInputMode == .trackpad)
+        #expect(decoded.desktopInputMode == .directTouch)
+        decoded.desktopInputMode = .trackpad
+        let saved = try JSONDecoder().decode(MacProfile.self, from: JSONEncoder().encode(decoded))
+        #expect(saved.id == profile.id)
+        #expect(saved.desktopInputMode == .trackpad)
+    }
+}

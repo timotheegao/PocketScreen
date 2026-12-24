@@ -1,4 +1,5 @@
 import SwiftUI
+import GameController
 
 struct RemoteDesktopScreen: View {
     let client: any RemoteSessionClient
@@ -24,6 +25,7 @@ struct RemoteDesktopScreen: View {
     @State private var modalTransition = false
     @State private var pendingPassword: PendingPassword?
     @State private var pendingSpotlight = false
+    @State private var pendingSystemKeyboard = false
     @State private var preferenceError = false
     @State private var notice: Notice?
 
@@ -40,14 +42,16 @@ struct RemoteDesktopScreen: View {
             self.remember = remember
         }
     }
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var mode: InputMode
     @State private var keyboard: RemoteKeyboard
     @State private var keyboardVisible = false
-    @State private var controlsVisible = true
-    @State private var toolbarWidth: CGFloat = 390
-    @State private var windowControlInsets = EdgeInsets()
+    @State private var controlsVisible = false
+    @State private var systemKeyboard = false
+    @State private var fillsScreen = true
+    @State private var keyboardFocusPoint: CGPoint?
+    @State private var focusProbe: Task<Void, Never>?
+    @AppStorage("desktop.automaticKeyboard") private var automaticKeyboard = true
     @State private var unlockVisible = false
     @State private var showDiagnostics = false
     @State private var showOneTime = false
@@ -73,27 +77,25 @@ struct RemoteDesktopScreen: View {
         if let fixture { authentication = FixtureBiometricAuthenticator(client: fixture) }
         else { authentication = LocalBiometricAuthenticator() }
         _authenticator = State(initialValue: authentication)
-        _mode = State(initialValue: profile.preferredInputMode)
+        _mode = State(initialValue: profile.desktopInputMode)
         _keyboard = State(initialValue: RemoteKeyboard(client: client))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header.fixedSize(horizontal: false, vertical: true)
+        ZStack(alignment: .bottom) {
+            RemoteCanvasView(client: client, presentation: client.presentation, generation: client.attemptGeneration, mode: mode,
+                             resetCounter: resetCounter, allowsInput: canvasInput && !controlsVisible,
+                             coveredBelow: false, fillingPassword: fill != nil, onInteraction: interacted,
+                             onDesktopGesture: performGesture, onDirectClick: probeForText,
+                             fillsScreen: fillsScreen && !client.lockSignal.isLocked)
+                .ignoresSafeArea()
             GeometryReader { available in
                 ZStack {
-                    RemoteCanvasView(client: client, presentation: client.presentation, generation: client.attemptGeneration, mode: mode,
-                                     resetCounter: resetCounter, allowsInput: canvasInput,
-                                     coveredBelow: keyboardVisible || unlockVisible || showShortcuts,
-                                     fillingPassword: fill != nil, onInteraction: cancelFill)
                     if scenePhase == .active, !client.isInputReady, let backdrop = client.disconnectedBackdrop {
                         Image(decorative: backdrop, scale: 1)
                             .resizable().scaledToFill()
                             .frame(width: available.size.width, height: available.size.height)
                             .clipped().allowsHitTesting(false)
-                    }
-                    if scenePhase != .active {
-                        Color(red: 0.055, green: 0.065, blue: 0.09)
                     }
                     if !client.isInputReady && client.state == .connected && !isSwitching && scenePhase == .active {
                         ProgressView(String(localized: "Waiting for Mac Desktop…")).tint(.white).foregroundStyle(.white)
@@ -132,7 +134,7 @@ struct RemoteDesktopScreen: View {
                     if cardVisible {
                         UnlockCard(method: authenticationMethod, phase: unlockPhase, message: unlockMessage,
                                    unlock: { beginSavedFill(automatic: true) },
-                                   manual: { cancelFill(); keyboardVisible = false; unlockVisible = true; refreshInput() },
+                                   manual: { interacted(); closeKeyboard(); unlockVisible = true; refreshInput() },
                                    dismiss: { dismissedEpisode = client.lockSignal.episode; cancelFill() })
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     } else if isSwitching && scenePhase == .active {
@@ -146,22 +148,6 @@ struct RemoteDesktopScreen: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .overlay(alignment: cardVisible || isSwitching ? .bottom : .top) {
-                    if let notice, scenePhase == .active, !blockingPresentation {
-                        Text(notice.message)
-                            .font(.subheadline.weight(.medium))
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(.black.opacity(0.85), in: Capsule())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 36)
-                            .allowsHitTesting(false)
-                            .accessibilityIdentifier("remote.notice")
-                            .transition(.opacity)
-                    }
-                }
             }
             if showShortcuts && !keyboardVisible && !unlockVisible && client.isInputReady {
                 KeyboardAccessoryBar(keyboard: keyboard, onInput: cancelFill, close: {
@@ -169,12 +155,68 @@ struct RemoteDesktopScreen: View {
                     showShortcuts = false
                 })
                 .frame(height: wideShortcuts ? 52 : 99)
+                .background(.black.opacity(0.82), in: .rect(cornerRadius: 16))
+                .frame(maxWidth: 900)
+                .padding(8)
             }
             if unlockVisible && !keyboardVisible && client.isInputReady {
-                unlockPanel.fixedSize(horizontal: false, vertical: true)
+                unlockPanel.fixedSize(horizontal: false, vertical: true).frame(maxWidth: 560)
+            }
+            ZStack {
+                if floatingVisible {
+                    FloatingKeyboard(keyboard: keyboard, focusPoint: keyboardFocusPoint, onInput: interacted, useSystemKeyboard: {
+                        interacted()
+                        keyboard.releaseAll()
+                        systemKeyboard = true
+                    }, close: closeKeyboard)
+                    .id(client.attemptGeneration)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .allowsHitTesting(floatingVisible && !controlsVisible)
+            .accessibilityHidden(!floatingVisible || controlsVisible)
+            .zIndex(controlsVisible ? 0 : 1)
+            if scenePhase == .active && !showsConnectionIssue {
+                DesktopControls(name: profile.name, status: modeTitle, color: statusColor,
+                                mode: mode, audio: client.audioState, audioTitle: audioButtonTitle,
+                                keyboardVisible: keyboardVisible, unlockVisible: unlockVisible, fillsScreen: fillsScreen,
+                                expanded: $controlsVisible, automaticKeyboard: $automaticKeyboard,
+                                action: controlAction)
             }
         }
-        .onGeometryChange(for: Bool.self) { $0.size.width >= 534 } action: { wideShortcuts = $0 }
+        .overlay {
+            if scenePhase != .active {
+                Color(red: 0.055, green: 0.065, blue: 0.09).ignoresSafeArea()
+            }
+        }
+        .overlay(alignment: controlsVisible || cardVisible || isSwitching ? .bottom : .top) {
+            if let notice, scenePhase == .active, !blockingPresentation {
+                Text(notice.message)
+                    .font(.subheadline.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 36)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("remote.notice")
+                    .transition(.opacity)
+            }
+        }
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .all)
+        .ignoresSafeArea(.keyboard)
+        .onChange(of: controlsVisible) { _, visible in
+            if visible { interacted() }
+        }
+        .onChange(of: client.presentation.region) { _, _ in resetFocusGeometry() }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            wideShortcuts = size.width >= 550
+            resetFocusGeometry()
+        }
         .overlay(alignment: .bottom) {
             if preferenceError && scenePhase == .active {
                 VStack {
@@ -197,7 +239,7 @@ struct RemoteDesktopScreen: View {
         .background(Color(red: 0.055, green: 0.065, blue: 0.09).ignoresSafeArea())
         .background(alignment: .topLeading) {
             RemoteKeyboardResponderView(keyboard: keyboard, focus: focus, generation: client.attemptGeneration,
-                                        epoch: inputEpoch, onWindow: updateWindow, onInput: pressInput)
+                                        epoch: inputEpoch, onWindow: updateWindow, onInput: pressInput, close: closeKeyboard)
                 .frame(width: 1, height: 1)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: cardVisible)
@@ -287,7 +329,7 @@ struct RemoteDesktopScreen: View {
         }
         .sheet(isPresented: $showDiagnostics, onDismiss: finishModal) {
             ConnectionDetailsView(client: client, profile: profile, savePreferences: savePreferences,
-                                  fit: { resetCounter += 1; showDiagnostics = false }, disconnect: disconnect)
+                                  fit: { fillsScreen = false; resetCounter += 1; showDiagnostics = false }, disconnect: disconnect)
         }
         .sheet(isPresented: $showOneTime, onDismiss: finishOneTime) { oneTimeSheet }
         .sheet(isPresented: $showReconnectPassword, onDismiss: finishReconnectPassword) {
@@ -352,130 +394,94 @@ struct RemoteDesktopScreen: View {
         return client.presentation.path?.capsuleTitle ?? String(localized: "Waiting for Screen")
     }
 
-    private var header: some View {
-        let available = toolbarWidth - windowControlInsets.leading - windowControlInsets.trailing
-        let compact = available < 380
-        return Group {
-            if available < 316 {
-                ScrollView(.horizontal) { toolbar(compact: true) }.scrollIndicators(.hidden)
-            } else {
-                toolbar(compact: compact)
-            }
+    private func controlAction(_ action: DesktopControls.Action) {
+        interacted()
+        switch action {
+        case .details:
+            beginModal()
+            showDiagnostics = true
+        case .input:
+            mode = mode == .directTouch ? .trackpad : .directTouch
+        case .audio:
+            audioAction()
+            return
+        case .keyboard:
+            if keyboardVisible { closeKeyboard() } else { presentKeyboard() }
+        case .shortcuts:
+            closeKeyboard()
+            unlockVisible = false
+            showShortcuts.toggle()
+        case .unlock:
+            closeKeyboard()
+            showShortcuts = false
+            unlockVisible.toggle()
+        case .scale:
+            fillsScreen.toggle()
+            resetCounter += 1
+        case .more:
+            beginModal()
+            showMore = true
+        case .desktop(let gesture):
+            performGesture(gesture)
         }
-        .padding(.horizontal, compact ? 4 : 10)
-        .padding(.vertical, horizontalSizeClass == .regular ? 2 : 4)
-        .padding(windowControlInsets)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
-        .background {
-            if #available(iOS 26, *), UIDevice.current.userInterfaceIdiom == .pad {
-                WindowControlMargins(insets: $windowControlInsets)
-            }
-        }
+        controlsVisible = false
     }
 
-    private func toolbar(compact: Bool) -> some View {
-        HStack(spacing: compact ? 0 : 5) {
-            Button {
-                beginModal()
-                showDiagnostics = true
-            } label: {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Circle().fill(statusColor).frame(width: 7, height: 7)
-                        Text(modeTitle)
-                    }
-                    .fixedSize()
-                    Image(systemName: "display")
-                        .foregroundStyle(statusColor)
-                }
-                    .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, compact ? 6 : 11)
-                    .frame(minWidth: 44, minHeight: 31)
-                    .background(.white.opacity(0.13), in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .layoutPriority(1)
-            .accessibilityLabel(modeTitle)
-            .accessibilityHint(String(localized: "Opens Display & Connection"))
-            .accessibilityIdentifier("remote.status")
-            if !compact {
-                if horizontalSizeClass == .regular {
-                    Text(profile.name)
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                } else {
-                    ViewThatFits(in: .horizontal) {
-                        Text(profile.name).font(.subheadline.weight(.medium)).fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                    .layoutPriority(-1)
-                }
-            }
-            Spacer(minLength: 0)
-            if controlsVisible {
-                Button(action: audioAction) {
-                    Image(systemName: client.audioState.icon)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel(audioButtonTitle)
-                .accessibilityValue(client.audioState.title)
-                .accessibilityIdentifier("remote.audio")
-                tool(mode.title, icon: mode.icon, id: "remote.mode", hint: mode.switchHint) {
-                    cancelFill()
-                    mode = mode == .trackpad ? .directTouch : .trackpad
-                }
-                tool(String(localized: "Keyboard"), icon: "keyboard", id: "remote.keyboard", selected: keyboardVisible,
-                     hint: String(localized: "Shows or hides the onscreen keyboard and Mac shortcuts")) {
-                    cancelFill()
-                    keyboard.clear()
-                    unlockVisible = false
-                    keyboardVisible.toggle()
-                }
-                tool(String(localized: "Unlock"), icon: "lock.open", id: "remote.unlock", selected: unlockVisible) {
-                    cancelFill()
-                    keyboardVisible = false
-                    keyboard.clear()
-                    unlockVisible.toggle()
-                }
-                Button {
-                    beginModal()
-                    showMore = true
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel(String(localized: "More Actions"))
-            }
-            Button {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { controlsVisible.toggle() }
-                if !controlsVisible { unlockVisible = false; cancelFill() }
-            } label: {
-                Image(systemName: controlsVisible ? "chevron.left.2" : "chevron.right.2")
-                    .font(.system(size: 13, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
-            }
-            .accessibilityLabel(controlsVisible ? String(localized: "Hide Controls") : String(localized: "Show Controls"))
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.white)
+    private func performGesture(_ gesture: DesktopGesture) {
+        interacted()
+        guard canvasInput else { return }
+        if gesture == .controls { controlsVisible.toggle() }
+        else { keyboard.desktopShortcut(gesture) }
     }
 
-    private func tool(_ label: String, icon: String, id: String, selected: Bool = false, hint: String = "",
-                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 16, weight: .medium))
-                if horizontalSizeClass == .regular {
-                    Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                }
-            }
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-            .background(selected ? Color.blue.opacity(0.48) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+    private func closeKeyboard() {
+        cancelProbe()
+        keyboard.releaseAll()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { keyboardVisible = false }
+    }
+
+    private func presentKeyboard(system: Bool = false, avoiding focusPoint: CGPoint? = nil) {
+        guard canvasInput else { return }
+        interacted()
+        keyboard.releaseAll()
+        unlockVisible = false
+        showShortcuts = false
+        keyboardFocusPoint = focusPoint
+        systemKeyboard = system
+        withAnimation(reduceMotion || system ? nil : .snappy(duration: 0.24)) { keyboardVisible = true }
+    }
+
+    private func cancelProbe() {
+        focusProbe?.cancel()
+        focusProbe = nil
+    }
+
+    private func resetFocusGeometry() {
+        cancelProbe()
+        keyboardFocusPoint = nil
+    }
+
+    private func interacted() {
+        cancelProbe()
+        cancelFill()
+    }
+
+    private var canProbe: Bool {
+        automaticKeyboard && canvasInput && mode == .directTouch && !keyboardVisible && !showShortcuts
+            && !controlsVisible && !unlockVisible && !client.lockSignal.isLocked && fill == nil
+            && !keyboard.hasPhysicalKeys && (fixture != nil || GCKeyboard.coalesced == nil)
+    }
+
+    private func probeForText(at point: CGPoint, windowPoint: CGPoint) {
+        guard canProbe else { return }
+        cancelProbe()
+        let generation = client.attemptGeneration
+        let epoch = inputEpoch
+        focusProbe = Task { @MainActor in
+            guard await client.detectTextInput(at: point), !Task.isCancelled, canProbe,
+                  client.attemptGeneration == generation, epoch == inputEpoch else { return }
+            presentKeyboard(avoiding: windowPoint)
         }
-        .accessibilityLabel(label)
-        .accessibilityHint(hint)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-        .accessibilityIdentifier(id)
     }
 
     private var unlockPanel: some View {
@@ -511,7 +517,7 @@ struct RemoteDesktopScreen: View {
         .tint(.white)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 18))
         .padding(8)
     }
 
@@ -545,11 +551,15 @@ struct RemoteDesktopScreen: View {
         attached && keyWindow && scenePhase == .active && client.isInputReady && !blockingPresentation
     }
 
+    private var floatingVisible: Bool {
+        keyboardVisible && !systemKeyboard && client.isInputReady && scenePhase == .active
+    }
+
     private var focus: RemoteFocus {
         guard canvasInput else { return .none }
         if fill != nil { return .hardware }
         guard !unlockVisible else { return .none }
-        return keyboardVisible ? .software : .hardware
+        return keyboardVisible && systemKeyboard ? .software : .hardware
     }
 
     private var cardVisible: Bool {
@@ -604,6 +614,11 @@ struct RemoteDesktopScreen: View {
     private var moreActions: some View {
         NavigationStack {
             List {
+                Button(String(localized: "System Keyboard"), systemImage: "globe") {
+                    pendingSystemKeyboard = true
+                    showMore = false
+                }
+                .accessibilityIdentifier("remote.system")
                 Button(String(localized: "Shortcuts"), systemImage: "keyboard") {
                     unlockVisible = false
                     showShortcuts.toggle()
@@ -614,6 +629,7 @@ struct RemoteDesktopScreen: View {
                     showMore = false
                 }
                 Button(String(localized: "Fit to Screen"), systemImage: "arrow.down.right.and.arrow.up.left") {
+                    fillsScreen = false
                     resetCounter += 1
                     showMore = false
                 }
@@ -629,6 +645,11 @@ struct RemoteDesktopScreen: View {
                     Button(String(localized: "Simulate Disconnect")) { fixture.simulateDisconnect(); showMore = false }
                         .accessibilityIdentifier("fixture.disconnect")
                 }
+                NavigationLink {
+                    GestureGuide()
+                } label: {
+                    Label("Touch Gestures", systemImage: "hand.draw")
+                }
                 Button(String(localized: "Disconnect"), systemImage: "xmark.circle", role: .destructive, action: disconnect)
             }
             .navigationTitle(String(localized: "More Actions"))
@@ -638,7 +659,7 @@ struct RemoteDesktopScreen: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 
     private func attachClipboardKeyboard() {
@@ -780,11 +801,13 @@ struct RemoteDesktopScreen: View {
     }
 
     private func cancelInput() {
+        cancelProbe()
         inputEpoch &+= 1
         keyboard.releaseAll()
     }
 
     private func cancelSensitiveInput(preservingAuthentication: Bool = false) {
+        controlsVisible = false
         notice = nil
         if !preservingAuthentication || unlockPhase != .authenticating { cancelFill() }
         keyboardVisible = false
@@ -809,6 +832,7 @@ struct RemoteDesktopScreen: View {
     }
 
     private func pressInput() -> Bool {
+        cancelProbe()
         if fill != nil { cancelFill(); return false }
         return canvasInput
     }
@@ -847,6 +871,8 @@ struct RemoteDesktopScreen: View {
         finishModal()
         if pendingSpotlight, canvasInput { keyboard.spotlight() }
         pendingSpotlight = false
+        if pendingSystemKeyboard { presentKeyboard(system: true) }
+        pendingSystemKeyboard = false
     }
 
     private func disconnect() {
@@ -855,36 +881,4 @@ struct RemoteDesktopScreen: View {
         close()
     }
 
-}
-
-/// The floating iPad window controls share the leading corner with our custom bar.
-@available(iOS 26, *)
-private struct WindowControlMargins: UIViewRepresentable {
-    @Binding var insets: EdgeInsets
-
-    final class Bar: UIView {
-        var report: (EdgeInsets) -> Void = { _ in }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            let edges = edgeInsets(for: .safeArea(cornerAdaptation: .horizontal))
-            let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-            let margins = EdgeInsets(top: 0, leading: rtl ? edges.right : edges.left,
-                                     bottom: 0, trailing: rtl ? edges.left : edges.right)
-            report(margins)
-        }
-    }
-
-    func makeUIView(context: Context) -> Bar {
-        let view = Bar()
-        view.isUserInteractionEnabled = false
-        view.report = { margins in
-            DispatchQueue.main.async {
-                if insets != margins { insets = margins }
-            }
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: Bar, context: Context) {}
 }

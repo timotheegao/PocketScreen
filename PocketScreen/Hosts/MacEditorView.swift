@@ -212,7 +212,7 @@ struct MacEditorView: View {
                     Picker(String(localized: "Route Preference"), selection: $profile.routePreference) {
                         ForEach(RoutePreference.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    Picker(String(localized: "Default Controls"), selection: $profile.preferredInputMode) {
+                    Picker(String(localized: "Default Controls"), selection: $profile.desktopInputMode) {
                         ForEach(InputMode.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                 }

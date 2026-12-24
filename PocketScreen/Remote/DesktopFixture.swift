@@ -40,6 +40,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     private var path = RenderPath.standard
     private let display = CALayer()
     private let feedback = CAShapeLayer()
+    @ObservationIgnored private var finder: FinderFixture?
 
     init(drawDesktop: Bool = true, path: RenderPath = .standard, matchesViewport: Bool = false,
          connectionFailure: SessionError? = nil) {
@@ -50,7 +51,13 @@ final class RecordingMockSessionClient: RemoteSessionClient {
             lockSignal = .init(episode: 1, reported: lock == "reported", visualPrompt: lock != "reported", state: .locked)
         }
         if fixtureArgument("-display-fixture") == "5k" { framebufferSize = CGSize(width: 5120, height: 2880) }
-        if drawDesktop { display.contents = Self.desktopImage(workspace: framebufferSize) }
+        #if targetEnvironment(simulator)
+        if drawDesktop && matchesViewport && fixtureArgument("-ui-fixture") == "desktop"
+            && ProcessInfo.processInfo.arguments.contains("-finder-fixture") {
+            finder = FinderFixture()
+        }
+        #endif
+        if drawDesktop && finder == nil { display.contents = Self.desktopImage(workspace: framebufferSize) }
         display.contentsGravity = .resize
         feedback.path = UIBezierPath(ovalIn: CGRect(x: -9, y: -9, width: 18, height: 18)).cgPath
         feedback.fillColor = UIColor.systemCyan.withAlphaComponent(0.45).cgColor
@@ -116,9 +123,14 @@ final class RecordingMockSessionClient: RemoteSessionClient {
               let target = MatchClientViewport.target(for: size, isPad: scene?.traitCollection.userInterfaceIdiom == .pad)
         else { return }
         let pixels = CGSize(width: Int(target.pixelWidth), height: Int(target.pixelHeight))
-        guard framebufferSize != pixels else { return }
+        guard framebufferSize != pixels || (finder != nil && display.contents == nil) else { return }
         framebufferSize = pixels
-        display.contents = Self.desktopImage(workspace: CGSize(width: Int(target.pointWidth), height: Int(target.pointHeight)))
+        let workspace = CGSize(width: Int(target.pointWidth), height: Int(target.pointHeight))
+        if let finder {
+            finder.render(in: display, workspace: workspace, density: pixels.width / workspace.width)
+        } else {
+            display.contents = Self.desktopImage(workspace: workspace)
+        }
     }
     func setCanvasActive(_ active: Bool) { canvasActive = active; reconcile() }
     func setPageAttached(_ attached: Bool) { self.attached = attached; reconcile() }
@@ -131,6 +143,10 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     func clearBackdrop() { disconnectedBackdrop = nil }
     func checkDesktopAfterReturn() {}
     func confirmVisibleDesktop() { lockSignal.state = .desktop; reconcile() }
+    func detectTextInput(at point: CGPoint) async -> Bool {
+        guard let finder, isInputReady, !lockSignal.isLocked else { return false }
+        return await finder.detectTextInput(at: point)
+    }
     func inspectUnlockTarget() async -> UnlockTarget? {
         guard lockSignal.state == .locked, fixtureArgument("-lock-fixture") != "ambiguous" else { return nil }
         return .init(generation: attemptGeneration, episode: lockSignal.episode, region: presentation.region,
@@ -210,6 +226,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         framebufferLayouts += 1
         display.frame = bounds
         display.contentsScale = scale
+        finder?.layout(in: bounds)
     }
 
     func connect(to profile: MacProfile, password: @escaping @MainActor () throws -> String) async throws {
@@ -246,6 +263,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
 
     func pointer(_ point: CGPoint, mask: UInt8) {
         record("pointer:\(mask):\(Int(point.x)),\(Int(point.y))")
+        if let finder { finder.pointer(point, mask: mask); return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         feedback.position = CGPoint(x: point.x / framebufferSize.width * display.bounds.width,
@@ -257,10 +275,12 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     func scroll(at point: CGPoint, delta: CGPoint, phase: AppleScrollEvent.Phase,
                 momentum: AppleScrollEvent.MomentumPhase, movePointer: Bool) {
         record("scroll:\(Int(delta.x)),\(Int(delta.y)):\(phase.rawValue)")
+        finder?.scroll(at: point, delta: delta)
     }
 
     func key(_ keysym: UInt32, down: Bool) {
         record("\(down ? "down" : "up"):\(String(keysym, radix: 16))")
+        if down { finder?.type(keysym) }
     }
 
     func flushInput() async {}

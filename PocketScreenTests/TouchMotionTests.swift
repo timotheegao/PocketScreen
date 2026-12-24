@@ -36,7 +36,8 @@ struct TouchMotionTests {
                 let jitter = CGPoint(x: point.x + 4, y: point.y + 2)
                 _ = touch.touchDown([point], at: start)
                 #expect(touch.move([jitter], at: start + 0.02, mode: mode).isEmpty)
-                #expect(touch.touchUp([jitter], remaining: [], at: start + 0.04, mode: mode) == [.click(jitter, 1)])
+                let expected = mode == .trackpad ? jitter : (index < 2 ? .zero : point)
+                #expect(touch.touchUp([jitter], remaining: [], at: start + 0.04, mode: mode) == [.click(expected, 1)])
             }
             _ = touch.touchDown([.zero], at: 0.3)
             let movement = touch.move([CGPoint(x: 8, y: 0)], at: 0.32, mode: mode)
@@ -168,6 +169,163 @@ struct TouchMotionTests {
         _ = motion.begin(.zero, at: 0)
         _ = motion.change(CGPoint(x: 0, y: 20), at: 0.03)
         #expect(motion.end(.zero, at: 0.14).map(\.momentum) == [.none])
+    }
+}
+
+extension TouchMotionTests {
+    @Test func directDragStartsAtContactWhenMotionBeatsTheHoldTimer() {
+        var motion = TouchMotion()
+        _ = motion.touchDown([.zero], at: 0)
+        let end = CGPoint(x: 32, y: 12)
+        #expect(motion.move([end], at: 0.21, mode: .directTouch) == [
+            .dragBegan(.zero), .pointer(end, timestamp: 0.21, dragging: true)
+        ])
+        #expect(motion.hold(at: 0.22, mode: .directTouch).isEmpty)
+        #expect(motion.touchUp([end], remaining: [], at: 0.29, mode: .directTouch) == [.dragEnded])
+    }
+
+    @Test func swipesFireOnceAfterAllThreeFingersCommit() {
+        let start = [CGPoint(x: 50, y: 80), CGPoint(x: 100, y: 70), CGPoint(x: 150, y: 85)]
+        let directions: [(CGFloat, CGFloat, DesktopGesture)] = [
+            (60, 8, .previousSpace), (-60, 3, .nextSpace), (10, -65, .missionControl), (-6, 55, .appWindows)
+        ]
+        for mode in [InputMode.directTouch, .trackpad] {
+            for (dx, dy, command) in directions {
+                var motion = TouchMotion()
+                let end = start.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                #expect(motion.touchDown([start[0]], at: 0).isEmpty)
+                #expect(motion.touchDown(Array(start.prefix(2)), at: 0.02).isEmpty)
+                if mode == .directTouch {
+                    let jitter = start.prefix(2).map { CGPoint(x: $0.x + 6, y: $0.y) }
+                    #expect(motion.move(jitter, at: 0.025, mode: mode).isEmpty)
+                }
+                #expect(motion.touchDown(start, at: 0.04).isEmpty)
+                #expect(!motion.canHold)
+                #expect(motion.move([end[0], end[1], start[2]], at: 0.10, mode: mode).isEmpty)
+                #expect(motion.move(end, at: 0.13, mode: mode) == [.desktop(command)])
+                #expect(motion.move(start, at: 0.17, mode: mode).isEmpty)
+                #expect(motion.touchUp(start, remaining: [start[0]], at: 0.2, mode: mode).isEmpty)
+                #expect(motion.touchUp([start[0]], remaining: [], at: 0.21, mode: mode).isEmpty)
+            }
+        }
+    }
+
+    @Test func threeFingerTapWaitsForFinalLiftAndCancelsCleanly() {
+        let points = [CGPoint(x: 80, y: 60), CGPoint(x: 110, y: 50), CGPoint(x: 150, y: 70)]
+        let pair = Array(points.prefix(2))
+        let one = [points[0]]
+        var motion = TouchMotion()
+        _ = motion.touchDown(points, at: 0)
+        #expect(motion.touchUp(points, remaining: pair, at: 0.05, mode: .directTouch).isEmpty)
+        #expect(motion.touchUp(pair, remaining: one, at: 0.07, mode: .directTouch).isEmpty)
+        #expect(motion.touchUp(one, remaining: [], at: 0.09, mode: .directTouch) == [.desktop(.controls)])
+
+        for cancel in 0...3 {
+            _ = motion.touchDown(points, at: 1)
+            switch cancel {
+            case 0: motion.setGeneration(2)
+            case 1: _ = motion.touchDown(points + [.zero], at: 1.01)
+            case 2: _ = motion.cancel()
+            default:
+                let diagonal = points.map { CGPoint(x: $0.x - 60, y: $0.y - 60) }
+                #expect(motion.move(diagonal, at: 1.08, mode: .directTouch).isEmpty)
+            }
+            #expect(motion.touchUp(points, remaining: [], at: 1.15, mode: .directTouch).isEmpty)
+        }
+    }
+
+    @Test func threeFingersRetireAnEstablishedDragOrScrollWithoutAnotherCommand() {
+        let start = [CGPoint.zero, CGPoint(x: 30, y: 30), CGPoint(x: 60, y: 60)]
+        let end = start.map { CGPoint(x: $0.x + 90, y: $0.y) }
+        for drag in [true, false] {
+            var motion = TouchMotion()
+            _ = motion.touchDown([start[0]], at: 0)
+            if drag {
+                #expect(motion.hold(at: 0.21, mode: .directTouch) == [.dragBegan(.zero)])
+            } else {
+                _ = motion.move([end[0]], at: 0.04, mode: .directTouch)
+            }
+            #expect(motion.touchDown(start, at: 0.24) == [drag ? .dragEnded : .scrollCancelled])
+            #expect(motion.move(end, at: 0.32, mode: .directTouch).isEmpty)
+            #expect(motion.touchUp(end, remaining: [], at: 0.36, mode: .directTouch).isEmpty)
+        }
+    }
+
+    @Test func directPanAtZoomKeepsScaleWhileTrackpadPanScrolls() {
+        let start = [CGPoint(x: 20, y: 40), CGPoint(x: 60, y: 40)]
+        let end = [CGPoint(x: 18, y: 90), CGPoint(x: 62, y: 90)]
+        for mode in [InputMode.directTouch, .trackpad] {
+            var motion = TouchMotion()
+            _ = motion.touchDown(start, at: 0, pansViewport: true)
+            let actions = motion.move(end, at: 0.03, mode: mode)
+            let center = CGPoint(x: 40, y: 40)
+            if mode == .directTouch {
+                #expect(actions == [.viewport(from: center, to: CGPoint(x: 40, y: 90), multiplier: 1)])
+            } else {
+                #expect(actions == [.scrollBegan(at: center, delta: CGPoint(x: 0, y: 50), timestamp: 0.03)])
+            }
+        }
+    }
+
+    @Test func brakingTouchCanRestartScrollButDoesNotClickOrHold() {
+        var scroll = ScrollMotion()
+        _ = scroll.begin(.zero, at: 0)
+        _ = scroll.change(CGPoint(x: 0, y: -35), at: 0.03)
+        _ = scroll.end(.zero, at: 0.04)
+        #expect(scroll.shouldBrakeOnTap)
+        var motion = TouchMotion()
+        _ = motion.touchDown([.zero], at: 0.05, stoppingMomentum: scroll.shouldBrakeOnTap)
+        _ = scroll.cancel()
+        #expect(!scroll.shouldBrakeOnTap && !motion.canHold)
+        #expect(motion.touchUp([.zero], remaining: [], at: 0.1, mode: .directTouch).isEmpty)
+        _ = motion.touchDown([.zero], at: 0.15, stoppingMomentum: true)
+        let delta = CGPoint(x: 0, y: 10)
+        #expect(motion.move([delta], at: 0.16, mode: .directTouch) == [.scrollBegan(at: .zero, delta: delta, timestamp: 0.16)])
+    }
+
+    @Test func reversingJustBeforeLiftCannotCoastInOldDirection() {
+        var scroll = ScrollMotion()
+        _ = scroll.begin(.zero, at: 0)
+        _ = scroll.change(CGPoint(x: 0, y: -50), at: 0.04)
+        _ = scroll.change(CGPoint(x: 0, y: 8), at: 0.06)
+        _ = scroll.end(.zero, at: 0.07)
+        #expect(scroll.step(1 / 120).first?.delta.y ?? 0 >= 0)
+    }
+
+    @MainActor @Test func fullBleedDirectTapUsesDesktopPixelsAndSuppressesRemoteCursorUntilHover() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        client.cursor = CanvasCursor(shape: CGPath(rect: CGRect(x: 0, y: 0, width: 12, height: 24), transform: nil))
+        let canvas = RemoteCanvas(client: client)
+        canvas.frame.size = CGSize(width: 320, height: 320)
+        window.addSubview(canvas)
+        defer { canvas.detach(); canvas.removeFromSuperview() }
+        var clicks: [CGPoint] = []
+        var gestures: [DesktopGesture] = []
+        canvas.configure(size: client.framebufferSize, mode: .directTouch, resetCounter: 0, allowsInput: true,
+                         generation: client.attemptGeneration, fillsScreen: true,
+                         onDesktopGesture: { gestures.append($0) }, onDirectClick: { pixel, windowPoint in
+                             clicks.append(pixel)
+                             #expect(windowPoint == CGPoint(x: 160, y: 40))
+                         }, onInteraction: {})
+        canvas.layoutIfNeeded()
+        let cursor = try #require(canvas.layer.sublayers?.dropFirst().first)
+        #expect(cursor.isHidden)
+        let location = CGPoint(x: 160, y: 40)
+        canvas.finishTouch([.click(location, 1), .click(location, 4), .desktop(.missionControl)])
+        #expect(clicks.count == 1 && gestures == [.missionControl])
+        let click = try #require(clicks.first)
+        #expect(abs(click.x - client.framebufferSize.width / 2) < 0.01)
+        #expect(abs(click.y - client.framebufferSize.height / 8) < 0.01)
+        #expect(client.events.count == 4)
+        canvas.updateHover(at: location, active: true)
+        #expect(!cursor.isHidden)
+        canvas.updateHover(at: .zero, active: false)
+        #expect(cursor.isHidden)
+        client.attemptGeneration += 1
+        canvas.finishTouch([.desktop(.nextSpace)])
+        #expect(gestures == [.missionControl])
     }
 }
 
