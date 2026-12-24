@@ -4,6 +4,29 @@ import UIKit
 @testable import PocketScreen
 
 struct ViewportTransformTests {
+    @MainActor @Test func hoverMovesWithoutWheelOrClickAndIgnoresLetterboxing() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let canvas = RemoteCanvas(client: client)
+        window.addSubview(canvas)
+        defer { canvas.detach() }
+        canvas.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        canvas.configure(size: client.framebufferSize, mode: .trackpad, resetCounter: 0,
+                         allowsInput: true, generation: client.attemptGeneration, onInteraction: {})
+        canvas.layoutIfNeeded()
+
+        canvas.updateHover(at: CGPoint(x: 80, y: 8), active: true)
+        canvas.updateHover(at: CGPoint(x: 80, y: 68), active: true)
+        canvas.updateHover(at: CGPoint(x: 80, y: 68), active: true)
+        canvas.updateHover(at: CGPoint(x: 160, y: 120), active: true)
+        canvas.updateHover(at: .zero, active: false)
+        #expect(client.events == ["pointer:0:320,208", "pointer:0:640,416"])
+        client.attemptGeneration += 1
+        canvas.updateHover(at: CGPoint(x: 200, y: 180), active: true)
+        #expect(client.events.count == 2)
+    }
+
     @MainActor @Test func offscreenTrackpadTapRevealsPointerWithoutClicking() throws {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let canvas = RemoteCanvas(client: client)
