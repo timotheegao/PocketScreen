@@ -11,12 +11,19 @@ concurrency:
 jobs:
   simulator:
     runs-on: xcode-27
-    timeout-minutes: 40
+    name: ${{ matrix.device }} tests
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iPad, iPhone]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Select available iPhone and iPad simulators
+      - name: Select an available simulator
+        env:
+          DEVICE: ${{ matrix.device }}
         run: |
           if [[ -d /Applications/Xcode_27.2.app ]]; then
             export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
@@ -27,32 +34,41 @@ jobs:
           import json, sys, os
           devices = json.load(sys.stdin)["devices"]
           versions = sorted((k for k in devices if ".iOS-" in k), reverse=True)
-          for prefix in ["iPhone", "iPad"]:
-              matches = [d for k in versions for d in devices[k] if d["name"].startswith(prefix)]
-              if not matches:
-                  sys.exit(f"No {prefix} simulator")
-              target = next((d for d in matches if "18 Pro" in d["name"] or "Pro 11" in d["name"]),matches[0])
-              print(prefix, target["name"])
-              with open(os.environ["GITHUB_ENV"],"a") as env:
-                  print(prefix.upper()+"="+target["udid"], file=env)
+          prefix = os.environ["DEVICE"]
+          matches = [d for k in versions for d in devices[k] if d["name"].startswith(prefix)]
+          if not matches:
+              sys.exit(f"No {prefix} simulator")
+          target = next((d for d in matches if "18 Pro" in d["name"] or "Pro 11" in d["name"]),matches[0])
+          print(prefix, target["name"])
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print("SIMULATOR_ID="+target["udid"], file=env)
           '
-      - name: Run unit, loopback and interface tests on iPhone
+      - name: Boot simulator and wait for services
+        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+      - name: Run app, loopback and UI tests on iPhone
+        if: matrix.device == 'iPhone'
         run: |
           xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
-            -destination "platform=iOS Simulator,id=$IPHONE" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$RUNNER_TEMP/phone.xcresult" \
             -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/phone.xcresult"
       - name: Run iPad interaction tests
-        if: ${{ !cancelled() && env.IPAD != '' }}
+        if: matrix.device == 'iPad'
         run: |
           xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
-            -destination "platform=iOS Simulator,id=$IPAD" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -resultBundlePath "$RUNNER_TEMP/pad.xcresult" \
             -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
             -only-testing:PocketScreenUITests
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/pad.xcresult"
+      - name: Shut down the simulator
+        if: ${{ !cancelled() && env.SIMULATOR_ID != '' }}
+        run: xcrun simctl shutdown "$SIMULATOR_ID" || true
       - name: Verify unsigned Release build for iOS devices
+        if: ${{ !cancelled() && matrix.device == 'iPad' }}
         run: |
           xcodebuild -quiet build -project PocketScreen.xcodeproj -scheme PocketScreen \
             -destination 'generic/platform=iOS' -configuration Release \
             -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO
       - name: Test transport package
-        if: ${{ !cancelled() && hashFiles('Vendor/rootshell-vnc/Tests/**/*.swift') != '' }}
+        if: ${{ !cancelled() && matrix.device == 'iPhone' }}
         run: swift test --package-path Vendor/rootshell-vnc --filter PocketScreenMediaRecoveryTests
