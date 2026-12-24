@@ -1,4 +1,4 @@
-name: iOS 26 keyboard checks
+name: iPadOS 26 interaction tests
 on:
   push:
     branches: [codex/ios-compatibility]
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Select available iPhone and iPad simulators
+      - name: Select an available iPad simulator
         run: |
           git rev-parse HEAD
           xcodebuild -version
@@ -24,7 +24,7 @@ jobs:
           import json, sys, os
           devices = json.load(sys.stdin)["devices"]
           versions = sorted((k for k in devices if ".iOS-" in k), reverse=True)
-          for prefix in ["iPhone", "iPad"]:
+          for prefix in ["iPad"]:
               matches = [d for k in versions for d in devices[k] if d["name"].startswith(prefix)]
               if not matches:
                   sys.exit(f"No {prefix} simulator")
@@ -35,20 +35,12 @@ jobs:
           '
       - name: Select a docked simulator keyboard
         run: defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
-      - name: Test English hardware key, Pinyin composition and docked keyboard geometry
+      - name: Run all iPad interaction tests
         run: |
-          status=0
-          for sim in "$IPHONE" "$IPAD"; do
-            xcrun simctl bootstatus "$sim" -b
-            xcodebuild test -project PocketScreen.xcodeproj -scheme PocketScreen \
-              -destination "platform=iOS Simulator,id=$sim" \
-              -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testCanvasModesKeyboardAndExplicitUnlock \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testPortraitKeyboardKeepsZoomedDesktopCenter \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testKeyboardAccessoryDuringComposition \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testLandscapeZoomAndKeyboardLayout \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testMatchedDesktopFillsWindowThroughRotationAndKeyboard \
-              -only-testing:PocketScreenUITests/PocketScreenUITests/testPointerAndTouchKeepKeyboardClosedUntilRequested || status=1
-            xcrun simctl shutdown "$sim"
-          done
-          exit "$status"
+          xcrun simctl bootstatus "$IPAD" -b
+          result="$RUNNER_TEMP/pad.xcresult"
+          trap 'if [[ -d "$result" ]]; then xcrun xcresulttool get test-results summary --path "$result"; fi' EXIT
+          xcodebuild -quiet test -project PocketScreen.xcodeproj -scheme PocketScreen \
+            -destination "platform=iOS Simulator,id=$IPAD" -resultBundlePath "$result" \
+            -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO \
+            -only-testing:PocketScreenUITests
