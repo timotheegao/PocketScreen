@@ -115,7 +115,7 @@ final class PocketScreenModel {
                     throw SessionError.missingPassword
                 }
                 guard connectionID == id, !Task.isCancelled else { return }
-                var connected = profile
+                var connected = request
                 connected.lastConnectedAt = Date()
                 connected.lastRouteKind = session.diagnostics?.endpoint.kind
                 if var saved = profiles.profiles.first(where: { $0.id == profile.id }) {

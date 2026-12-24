@@ -6,6 +6,8 @@ struct RemoteDesktopScreen: View {
     let credentials: any CredentialStoring
     let fixture: RecordingMockSessionClient?
     let close: () -> Void
+    let reconnect: (() -> Void)?
+    @State private var actions = DesktopActions()
     let saveModes: (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -27,25 +29,27 @@ struct RemoteDesktopScreen: View {
     init(client: any RemoteSessionClient, profile: MacProfile, credentials: any CredentialStoring,
          fixture: RecordingMockSessionClient?,
          saveModes: @escaping (ConnectionPerformanceMode, DisplaySizingMode) throws -> Void = { _, _ in },
-         close: @escaping () -> Void) {
+         reconnect: (() -> Void)? = nil, close: @escaping () -> Void) {
         self.client = client
         self.profile = profile
         self.credentials = credentials
         self.fixture = fixture
         self.close = close
+        self.reconnect = reconnect
         self.saveModes = saveModes
         _mode = State(initialValue: profile.preferredInputMode)
         _keyboard = State(initialValue: RemoteKeyboard(client: client))
     }
 
-    var body: some View {
+    private var desktop: some View {
         VStack(spacing: 0) {
-            header.fixedSize(horizontal: false, vertical: true)
+            if controlsVisible { header.fixedSize(horizontal: false, vertical: true) }
             GeometryReader { available in
                 ZStack {
                     RemoteCanvasView(client: client, presentation: client.presentation, generation: client.attemptGeneration, mode: mode,
-                                     resetCounter: resetCounter, allowsInput: scenePhase == .active && client.isInputReady && !showDiagnostics && !showOneTime,
-                                     coveredBelow: keyboardVisible || unlockVisible, fillingPassword: fill != nil, onInteraction: cancelFill)
+                                     resetCounter: resetCounter, allowsInput: readyForInteraction,
+                                     coveredBelow: keyboardVisible || unlockVisible, fillingPassword: fill != nil, onInteraction: cancelFill,
+                                     keyboardVisible: keyboardVisible)
                     if !client.isInputReady && client.state == .connected {
                         ProgressView(String(localized: "Waiting for Mac Desktop…")).tint(.white).foregroundStyle(.white)
                     }
@@ -57,7 +61,12 @@ struct RemoteDesktopScreen: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                            Button(String(localized: "Back to My Macs"), action: close).buttonStyle(.borderedProminent)
+                            if let reconnect, client.state != .failed(.authentication) {
+                                Button(String(localized: "Reconnect"), action: reconnect)
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityIdentifier("remote.reconnect")
+                            }
+                            Button(String(localized: "Back to My Macs"), action: close).buttonStyle(.bordered)
                         }
                         .padding(24)
                         .frame(maxWidth: 340)
@@ -83,6 +92,32 @@ struct RemoteDesktopScreen: View {
                 unlockPanel.fixedSize(horizontal: false, vertical: true)
             }
         }
+        .statusBarHidden(!controlsVisible)
+        .overlay(alignment: .trailing) {
+            if !controlsVisible {
+                Button { controlsVisible = true } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.bold())
+                        .frame(width: 28, height: 44)
+                        .background(.regularMaterial, in: Capsule())
+                        .frame(width: 44, height: 52).contentShape(Rectangle())
+                }
+                .accessibilityLabel(String(localized: "Show Controls"))
+                .accessibilityIdentifier("remote.showControls")
+            }
+        }
+        .overlay(alignment: .top) {
+            if let text = actions.message {
+                Text(text).font(.footnote.weight(.medium))
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 12).padding(.top, controlsVisible ? 58 : 8)
+                    .allowsHitTesting(false)
+            } else if actions.transferring {
+                ProgressView().padding(10).background(.regularMaterial, in: Circle())
+                    .padding(.top, 58).allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .bottomLeading) {
             if let fixture {
                 Text(fixture.eventLog.isEmpty ? "ready" : fixture.eventLog)
@@ -93,10 +128,14 @@ struct RemoteDesktopScreen: View {
         }
         .background(Color(red: 0.055, green: 0.065, blue: 0.09).ignoresSafeArea())
         .overlay(alignment: .topLeading) {
-            RemoteKeyboardResponderView(keyboard: keyboard, visible: keyboardVisible && client.isInputReady && scenePhase == .active,
-                                        onInput: cancelFill)
+            RemoteKeyboardResponderView(keyboard: keyboard, visible: keyboardVisible && readyForInteraction,
+                                        onInput: cancelFill, acceptsHardwareInput: readyForInteraction && !unlockVisible && fill == nil)
                 .frame(width: 1, height: 1).allowsHitTesting(false)
         }
+    }
+
+    var body: some View {
+        desktop
         .onAppear {
             client.setCanvasActive(scenePhase == .active)
             refreshPasswordAvailability()
@@ -105,6 +144,7 @@ struct RemoteDesktopScreen: View {
             client.setCanvasActive(phase == .active)
             if phase == .active { refreshPasswordAvailability() }
             else { cancelSensitiveInput() }
+            if phase == .background { actions.cancel() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             client.setCanvasActive(false)
@@ -114,10 +154,37 @@ struct RemoteDesktopScreen: View {
             cancelSensitiveInput()
         }
         .onChange(of: client.state) { _, state in
-            if state != .connected { cancelSensitiveInput() }
+            if state != .connected {
+                actions.cancel()
+                cancelSensitiveInput()
+                switch state {
+                case .failed, .disconnected:
+                    showDiagnostics = false
+                    controlsVisible = true
+                default: break
+                }
+            }
         }
-        .onChange(of: client.attemptGeneration) { _, _ in cancelSensitiveInput() }
-        .onDisappear(perform: cancelSensitiveInput)
+        .onChange(of: client.showsLoginPrompt, initial: true) { _, locked in
+            if locked {
+                actions.cancel()
+                cancelSensitiveInput()
+                controlsVisible = true
+                unlockVisible = true
+            } else {
+                actions.cancelAuthentication()
+                cancelFill()
+                unlockVisible = false
+            }
+        }
+        .onChange(of: client.attemptGeneration) { _, _ in
+            actions.cancel()
+            cancelSensitiveInput()
+        }
+        .onDisappear {
+            actions.cancel()
+            cancelSensitiveInput()
+        }
         .sheet(isPresented: $showDiagnostics) {
             ConnectionDetailsView(client: client, profile: profile, saveModes: saveModes,
                                   fit: { resetCounter += 1; showDiagnostics = false }, disconnect: disconnect)
@@ -128,6 +195,11 @@ struct RemoteDesktopScreen: View {
         )) {
             Button(String(localized: "OK"), role: .cancel) { error = nil }
         } message: { Text(error ?? "") }
+    }
+
+    private var readyForInteraction: Bool {
+        scenePhase == .active && client.isInputReady && !showDiagnostics && !showOneTime
+            && !actions.authenticating && error == nil
     }
 
     private var statusColor: Color {
@@ -193,7 +265,7 @@ struct RemoteDesktopScreen: View {
                 .layoutPriority(-1)
             }
             Spacer(minLength: 0)
-            if controlsVisible {
+            Group {
                 tool(mode.title, icon: mode.icon, id: "remote.mode", hint: mode.switchHint) {
                     cancelFill()
                     mode = mode == .trackpad ? .directTouch : .trackpad
@@ -220,20 +292,36 @@ struct RemoteDesktopScreen: View {
                         cancelFill()
                         resetCounter += 1
                     }
+                    Section(String(localized: "Clipboard Text")) {
+                        Button(String(localized: "Send to Mac Clipboard"), systemImage: "arrow.up.doc") {
+                            cancelFill()
+                            actions.transferText(.toMac, with: client)
+                        }
+                        .accessibilityIdentifier("remote.clipboard.send")
+                        Button(String(localized: "Copy from Mac Clipboard"), systemImage: "arrow.down.doc") {
+                            cancelFill()
+                            actions.transferText(.fromMac, with: client)
+                        }
+                        .accessibilityIdentifier("remote.clipboard.receive")
+                    }
+                    .disabled(!readyForInteraction || actions.transferring || unlockVisible || client.showsLoginPrompt)
                     Button(String(localized: "Disconnect"), systemImage: "xmark.circle", role: .destructive, action: disconnect)
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 34, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel(String(localized: "More Actions"))
+                .accessibilityIdentifier("remote.more")
             }
             Button {
-                controlsVisible.toggle()
-                if !controlsVisible { unlockVisible = false; cancelFill() }
+                cancelSensitiveInput()
+                unlockVisible = false
+                controlsVisible = false
             } label: {
-                Image(systemName: controlsVisible ? "chevron.left.2" : "chevron.right.2")
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 13, weight: .semibold)).frame(width: 32, height: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel(controlsVisible ? String(localized: "Hide Controls") : String(localized: "Show Controls"))
+            .accessibilityLabel(String(localized: "Hide Controls"))
+            .accessibilityIdentifier("remote.hideControls")
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
@@ -292,6 +380,21 @@ struct RemoteDesktopScreen: View {
             .controlSize(.regular)
             .font(.footnote.weight(.semibold))
             .labelStyle(.titleOnly)
+            if client.reportsLoginWindow == true && passwordAvailable {
+                Button {
+                    actions.verifyForSubmission(on: client) {
+                        guard unlockVisible, !showDiagnostics, !showOneTime else { return }
+                        beginSavedFill(submit: true)
+                    }
+                } label: {
+                    Label(String(localized: "Verify, Fill & Press Return"), systemImage: "person.badge.key")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .disabled(fill != nil || actions.authenticating || actions.transferring)
+                .accessibilityIdentifier("unlock.verify")
+            }
         }
         .foregroundStyle(.white)
         .tint(.white)
@@ -329,22 +432,23 @@ struct RemoteDesktopScreen: View {
             && ((try? credentials.contains(profileID: profile.id, username: profile.username)) == true)
     }
 
-    private func beginSavedFill() {
-        guard scenePhase == .active, client.state == .connected, fill == nil else { return }
+    private func beginSavedFill(submit: Bool = false) {
+        guard UIApplication.shared.applicationState == .active, client.isInputReady, fill == nil,
+              !submit || client.reportsLoginWindow == true else { return }
         do {
             guard let secret = try credentials.password(profileID: profile.id, username: profile.username) else {
                 passwordAvailable = false
                 showOneTime = true
                 return
             }
-            beginFill(secret)
+            beginFill(secret, submit: submit)
         } catch {
             self.error = (error as? LocalizedError)?.errorDescription ?? String(localized: "Couldn’t read the saved password.")
         }
     }
 
-    private func beginFill(_ secret: String) {
-        guard scenePhase == .active, client.state == .connected, fill == nil else { return }
+    private func beginFill(_ secret: String, submit: Bool = false) {
+        guard UIApplication.shared.applicationState == .active, client.isInputReady, fill == nil else { return }
         let id = UUID()
         fillID = id
         let generation = client.attemptGeneration
@@ -352,8 +456,9 @@ struct RemoteDesktopScreen: View {
         fill = Task {
             defer { if fillID == id { fill = nil } }
             do {
-                try await UnlockSequencer().fill(secret, on: client, isActive: {
+                try await UnlockSequencer().fill(secret, on: client, submit: submit, isActive: {
                     UIApplication.shared.applicationState == .active && client.attemptGeneration == generation
+                        && (!submit || client.reportsLoginWindow == true)
                 }, clearModifiers: keyboard.releaseAllModifiers)
             } catch is CancellationError {
                 return
@@ -379,6 +484,7 @@ struct RemoteDesktopScreen: View {
     }
 
     private func disconnect() {
+        actions.cancel()
         cancelSensitiveInput()
         showDiagnostics = false
         close()

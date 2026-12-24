@@ -157,6 +157,46 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars[copy("画面与连接", "Display & Connection")].exists)
     }
 
+    func testExpandedDesktopAndExplicitVideoRetry() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        let initialHeight = canvas.frame.height
+        app.buttons["remote.hideControls"].tap()
+        XCTAssertTrue(app.buttons["remote.showControls"].waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(canvas.frame.height, initialHeight)
+        XCTAssertFalse(app.buttons["remote.status"].exists)
+        app.buttons["remote.showControls"].tap()
+        let status = app.buttons["remote.status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        status.tap()
+        let retry = app.buttons["details.retryVideo"]
+        reveal(retry, in: app)
+        retry.tap()
+        waitForEvent("retry-video", in: app)
+        XCTAssertEqual(status.label, copy("高性能", "High Performance"))
+        status.tap()
+        XCTAssertFalse(retry.exists)
+        let picker = app.buttons["details.performance"]
+        reveal(picker, in: app)
+        picker.tap()
+        app.buttons[copy("低带宽视频", "Low Bandwidth Video")].tap()
+        XCTAssertTrue(app.buttons["details.apply"].waitForExistence(timeout: 5))
+    }
+
+    func testReportedLoginOffersVerificationWithoutSendingKeys() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-locked-fixture"]
+        launch(app)
+        XCTAssertTrue(app.buttons["unlock.verify"].waitForExistence(timeout: 5))
+        XCTAssertFalse(eventLog(app).contains("down:"))
+        app.buttons["remote.unlock"].tap()
+        XCTAssertFalse(app.buttons["unlock.verify"].exists)
+        XCTAssertFalse(eventLog(app).contains("down:"))
+    }
+
     func testDismissedDetailsStopTakingSnapshots() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-fixture", "desktop"]

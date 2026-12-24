@@ -764,8 +764,14 @@ struct AppleMediaRTPReorderBuffer {
     /// fragments cannot complete after foregrounding, but retain the expected
     /// sequence so the first new packet yields a real measured gap.
     mutating func markMediaInterruption() {
+        compoundGapHeldPackets.removeAll(keepingCapacity: true)
         for ssrc in Array(streams.keys) {
             guard var state = streams[ssrc] else { continue }
+            guard state.started else {
+                // Start a fresh hold when this source sends its first packet after resume.
+                streams.removeValue(forKey: ssrc)
+                continue
+            }
             state.pending.removeAll(keepingCapacity: true)
             state.nearestFutureSequence = nil
             state.gapDeadlineNanos = nil
@@ -889,6 +895,10 @@ struct AppleMediaRTPReorderBuffer {
     /// same ordering makes VideoStreamManager observe and gate the sequence
     /// jump before any held sibling-band picture can be decoded.
     private mutating func finalizeCompoundGapHold(_ input: Result) -> Result {
+        // With one source, drain() has already stopped at the first hole.
+        // Holding its contiguous prefix behind a second hole would delay
+        // usable video and emit the repaired prefix after newer packets.
+        if streams.count == 1 && compoundGapHeldPackets.isEmpty { return input }
         let hasPendingGap = streams.values.contains { $0.gapDeadlineNanos != nil }
         // Normal media never pays for packet materialization or array copies.
         // The holding path is cold and exists only for an observed RTP hole.

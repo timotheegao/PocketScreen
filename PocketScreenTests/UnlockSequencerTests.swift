@@ -16,6 +16,37 @@ struct UnlockSequencerTests {
         #expect(Array(client.events.suffix(2)) == ["down:ff0d", "up:ff0d"])
     }
 
+    @Test func explicitSubmissionAppendsOneReturn() async throws {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        try await UnlockSequencer(pace: .zero).fill("a", on: client, submit: true, clearModifiers: {})
+        #expect(client.events == ["down:61", "up:61", "down:ff0d", "up:ff0d"])
+    }
+
+    @Test func losingLoginStateAfterLastCharacterSuppressesReturn() async {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        await #expect(throws: CancellationError.self) {
+            try await UnlockSequencer(pace: .zero).fill("a", on: client, submit: true,
+                isActive: { !client.events.contains("up:61") }, clearModifiers: {})
+        }
+        #expect(client.events == ["down:61", "up:61"])
+    }
+
+    @Test func hardwareFocusRequiresAKeyboardAndAnInteractiveCanvas() {
+        let client = RecordingMockSessionClient(drawDesktop: false)
+        let field = RemoteKeyField(keyboard: RemoteKeyboard(client: client))
+        field.configureFocus(requested: false, allowsHardware: true, attached: false)
+        #expect(!field.wantsFocus)
+        field.configureFocus(requested: false, allowsHardware: true, attached: true)
+        #expect(field.wantsFocus)
+        #expect(field.inputAccessoryView == nil)
+        field.configureFocus(requested: false, allowsHardware: false, attached: true)
+        #expect(!field.wantsFocus)
+        field.configureFocus(requested: true, allowsHardware: true, attached: false)
+        #expect(field.wantsFocus)
+        #expect(field.inputAccessoryView != nil)
+        #expect(client.events.isEmpty)
+    }
+
     @Test func validatesAllCharactersBeforeFirstKey() async {
         let client = RecordingMockSessionClient(drawDesktop: false)
         for password in ["abcé", "abc\n", "abc🔑", ""] {

@@ -37,6 +37,8 @@
 "Check your Mac username, password, and Screen Sharing permissions." = "Check your Mac username, password, and Screen Sharing permissions.";
 "Choose a nearby Mac or enter an address for the selected connection method." = "Choose a nearby Mac or enter an address for the selected connection method.";
 "Choose your Mac" = "Choose your Mac";
+"Clipboard Text" = "Clipboard Text";
+"Clipboard changed. Try again." = "Clipboard changed. Try again.";
 "Command" = "Command";
 "Connect" = "Connect";
 "Connect away from home. Both devices must be on the same Tailscale network." = "Connect away from home. Both devices must be on the same Tailscale network.";
@@ -54,6 +56,9 @@
 "Connection Route" = "Connection Route";
 "Connection Timed Out" = "Connection Timed Out";
 "Control" = "Control";
+"Copied Mac text to this device." = "Copied Mac text to this device.";
+"Copy from Mac Clipboard" = "Copy from Mac Clipboard";
+"Copy up to 1 MB of text first." = "Copy up to 1 MB of text first.";
 "Couldn’t Complete the Action" = "Couldn’t Complete the Action";
 "Couldn’t Fill Password" = "Couldn’t Fill Password";
 "Couldn’t Start Screen Sharing" = "Couldn’t Start Screen Sharing";
@@ -66,6 +71,7 @@
 "Couldn’t save the Wi-Fi association." = "Couldn’t save the Wi-Fi association.";
 "Couldn’t save this Mac. Try again." = "Couldn’t save this Mac. Try again.";
 "Couldn’t search for Macs. Check Wi-Fi." = "Couldn’t search for Macs. Check Wi-Fi.";
+"Couldn’t send clipboard text." = "Couldn’t send clipboard text.";
 "Couldn’t start Screen Sharing. Check the Mac address and sign-in method." = "Couldn’t start Screen Sharing. Check the Mac address and sign-in method.";
 "Couldn’t update the last connection." = "Couldn’t update the last connection.";
 "Current Connection" = "Current Connection";
@@ -100,6 +106,7 @@
 "Fit to Screen" = "Fit to Screen";
 "Found on Wi-Fi" = "Found on Wi-Fi";
 "Frame Rate" = "Frame Rate";
+"Frames Dropped During Recovery" = "Frames Dropped During Recovery";
 "Friday, December 4" = "Friday, December 4";
 "Getting Started" = "Getting Started";
 "Hide Controls" = "Hide Controls";
@@ -116,6 +123,7 @@
 "Local Wi-Fi" = "Local Wi-Fi";
 "Local Wi-Fi Only" = "Local Wi-Fi Only";
 "Looking for nearby Macs…" = "Looking for nearby Macs…";
+"Low Bandwidth Video" = "Low Bandwidth Video";
 "Mac Address Required" = "Mac Address Required";
 "Mac Login Password" = "Mac Login Password";
 "Mac Password Required" = "Mac Password Required";
@@ -144,6 +152,7 @@
 "Negotiating" = "Negotiating";
 "No Mac app to install" = "No Mac app to install";
 "No Macs with Screen Sharing found." = "No Macs with Screen Sharing found.";
+"No clipboard text received from the Mac." = "No clipboard text received from the Mac.";
 "OK" = "OK";
 "On your Mac, check that Screen Sharing is on in System Settings → General → Sharing." = "On your Mac, check that Screen Sharing is on in System Settings → General → Sharing.";
 "On your Mac, go to System Settings → General → Sharing and turn on Screen Sharing." = "On your Mac, go to System Settings → General → Sharing and turn on Screen Sharing.";
@@ -155,6 +164,7 @@
 "Optimize Unlocked Desktop" = "Optimize Unlocked Desktop";
 "Option" = "Option";
 "Other Method (Type %@)" = "Other Method (Type %@)";
+"Packet Gaps" = "Packet Gaps";
 "Packet Loss" = "Packet Loss";
 "PocketScreen" = "PocketScreen";
 "PocketScreen uses the screen sharing built into macOS." = "PocketScreen uses the screen sharing built into macOS.";
@@ -162,6 +172,7 @@
 "Quality" = "Quality";
 "Quick Connect" = "Quick Connect";
 "Reconnect using the password you normally use to sign in to this Mac." = "Reconnect using the password you normally use to sign in to this Mac.";
+"Reconnect" = "Reconnect";
 "Reconnecting" = "Reconnecting";
 "Remember Password" = "Remember Password";
 "Remember Password in Keychain" = "Remember Password in Keychain";
@@ -172,6 +183,7 @@
 "Remove and Forget Password" = "Remove and Forget Password";
 "Replace Saved Password" = "Replace Saved Password";
 "Resolution" = "Resolution";
+"Retry Video" = "Retry Video";
 "Return" = "Return";
 "Return Key" = "Return Key";
 "Right Arrow" = "Right Arrow";
@@ -186,6 +198,7 @@
 "Screen Data Encryption" = "Screen Data Encryption";
 "Screen Sharing Unavailable at This Address" = "Screen Sharing Unavailable at This Address";
 "Screen sharing feels slow?" = "Screen sharing feels slow?";
+"Send to Mac Clipboard" = "Send to Mac Clipboard";
 "Shift" = "Shift";
 "Show Controls" = "Show Controls";
 "Shows Macs found on the same Wi-Fi" = "Shows Macs found on the same Wi-Fi";
@@ -206,6 +219,7 @@
 "Tap the password field on your Mac’s screen. Fill the password, then tap Return." = "Tap the password field on your Mac’s screen. Fill the password, then tap Return.";
 "Tap to connect over Wi-Fi" = "Tap to connect over Wi-Fi";
 "Technical Details" = "Technical Details";
+"Text sent. Paste on your Mac with ⌘V." = "Text sent. Paste on your Mac with ⌘V.";
 "Thanks to rootshell-vnc and the other open source projects that make PocketScreen possible." = "Thanks to rootshell-vnc and the other open source projects that make PocketScreen possible.";
 "The Mac refused the connection. Check that Screen Sharing is on." = "The Mac refused the connection. Check that Screen Sharing is on.";
 "The connection timed out. Check your network and try again." = "The connection timed out. Check your network and try again.";
@@ -227,6 +241,10 @@
 "Use Mac Display Size" = "Use Mac Display Size";
 "Use the account you normally sign in to this Mac with. You can save its password in Keychain." = "Use the account you normally sign in to this Mac with. You can save its password in Keychain.";
 "Screen Sharing uses the password you normally enter to sign in to your Mac." = "Screen Sharing uses the password you normally enter to sign in to your Mac.";
+"Uses less bandwidth for video. Text may soften during motion." = "Uses less bandwidth for video. Text may soften during motion.";
+"Verification stopped. No password entered." = "Verification stopped. No password entered.";
+"Verify to enter your saved Mac password and press Return." = "Verify to enter your saved Mac password and press Return.";
+"Verify, Fill & Press Return" = "Verify, Fill & Press Return";
 "Version %@ (%@)" = "Version %@ (%@)";
 "Wait for your Mac to reconnect before applying these settings." = "Wait for your Mac to reconnect before applying these settings.";
 "Waiting for Mac Desktop…" = "Waiting for Mac Desktop…";

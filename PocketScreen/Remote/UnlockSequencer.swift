@@ -12,7 +12,7 @@ struct UnlockSequencer {
 
     func fill(
         _ password: String, on client: any RemoteSessionClient,
-        isActive: () -> Bool = { true }, clearModifiers: () -> Void
+        submit: Bool = false, isActive: () -> Bool = { true }, clearModifiers: () -> Void
     ) async throws {
         let symbols = password.utf8
         guard !symbols.isEmpty, symbols.allSatisfy({ (32...126).contains($0) }) else {
@@ -30,6 +30,14 @@ struct UnlockSequencer {
             client.tapKey(UInt32(symbol))
             await client.flushInput()
             try await Task.sleep(for: pace)
+        }
+        if submit {
+            try Task.checkCancellation()
+            guard isActive(), client.isInputReady, client.attemptGeneration == generation else {
+                throw CancellationError()
+            }
+            client.tapKey(0xff0d)
+            await client.flushInput()
         }
     }
 }

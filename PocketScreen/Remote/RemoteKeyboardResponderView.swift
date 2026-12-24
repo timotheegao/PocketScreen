@@ -1,10 +1,12 @@
 import SwiftUI
 import UIKit
+import GameController
 
 struct RemoteKeyboardResponderView: UIViewRepresentable {
     let keyboard: RemoteKeyboard
     let visible: Bool
     let onInput: () -> Void
+    var acceptsHardwareInput = false
 
     func makeUIView(context: Context) -> RemoteKeyField {
         RemoteKeyField(keyboard: keyboard)
@@ -12,13 +14,11 @@ struct RemoteKeyboardResponderView: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteKeyField, context: Context) {
         view.onInput = onInput
-        view.wantsFocus = visible
-        view.applyFocus()
+        view.configureFocus(requested: visible, allowsHardware: acceptsHardwareInput)
     }
 
     static func dismantleUIView(_ view: RemoteKeyField, coordinator: Void) {
-        view.wantsFocus = false
-        view.applyFocus()
+        view.configureFocus(requested: false, allowsHardware: false)
     }
 }
 
@@ -34,6 +34,11 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
     private var pressOrder: [UIKeyboardHIDUsage] = []
     var onInput: () -> Void = {}
     var wantsFocus = false
+    private var softwareRequested = false
+    private var capturesHardware = false
+    private var hardwareOnly = false
+    private var shortcutBar: RemoteInputAccessory?
+    private let suppressedKeyboard = UIView(frame: .zero)
 
     init(keyboard: RemoteKeyboard) {
         self.keyboard = keyboard
@@ -46,8 +51,11 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
                 reloadInputViews()
             }
         }
+        shortcutBar = accessory
         inputAccessoryView = accessory
-        // Leave keyboard presentation to UIKit, including when a hardware keyboard is attached.
+        for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged), name: name, object: nil)
+        }
         inputAssistantItem.leadingBarButtonGroups = []
         inputAssistantItem.trailingBarButtonGroups = []
         autocorrectionType = .no
@@ -69,6 +77,30 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        applyFocus()
+    }
+
+    @objc nonisolated private func keyboardChanged() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.configureFocus(requested: self.softwareRequested, allowsHardware: self.capturesHardware)
+        }
+    }
+
+    func configureFocus(requested: Bool, allowsHardware: Bool,
+                        attached: Bool = GCKeyboard.coalesced != nil) {
+        softwareRequested = requested
+        capturesHardware = allowsHardware
+        let capture = !requested && allowsHardware && attached
+        // A connected keyboard should not force the on-screen accessory or
+        // steal focus from sheets. Tear down held keys when changing paths.
+        if hardwareOnly != capture {
+            if isFirstResponder { _ = resignFirstResponder() }
+            hardwareOnly = capture
+            inputView = capture ? suppressedKeyboard : nil
+            inputAccessoryView = capture ? nil : shortcutBar
+        }
+        wantsFocus = requested || capture
         applyFocus()
     }
 

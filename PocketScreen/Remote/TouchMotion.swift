@@ -13,13 +13,14 @@ struct TouchMotion {
         case scrollEnded(CGPoint, timestamp: TimeInterval)
         case scrollCancelled
         case viewport(from: CGPoint, to: CGPoint, multiplier: CGFloat)
+        case pan(CGPoint)
     }
 
     private enum Intent {
-        case single, pointer, drag, pair, scroll, viewport, remainder, blocked
+        case single, pointer, drag, pair, scroll, viewport, pan, remainder, blocked
     }
 
-    static let holdDuration: TimeInterval = 0.23
+    static let holdDuration: TimeInterval = 0.35
     private static let tapDuration: TimeInterval = 0.25
     private static let tapSlop: CGFloat = 7
     private var intent = Intent.blocked
@@ -36,6 +37,8 @@ struct TouchMotion {
     var followsPointer: Bool { intent == .pointer || intent == .drag }
     var isDragging: Bool { intent == .drag }
 
+    mutating func forgetLastTap() { lastTap = nil }
+
     mutating func setGeneration(_ generation: UInt64) {
         guard self.generation != generation else { return }
         // The session releases the retired transport. Never send its release to the new one.
@@ -50,6 +53,10 @@ struct TouchMotion {
             quickDrag = lastTap.map { time - $0.time <= 0.28 && distance(points[0], $0.point) <= 24 } ?? false
         } else if points.count == 2 && (previous.isEmpty || (previous.count == 1 && intent != .remainder && intent != .blocked)) {
             intent = .pair
+            quickDrag = false
+        } else if points.count == 3 && (previous.isEmpty || (intent != .remainder && intent != .blocked)) {
+            // A third contact ends an in-flight remote scroll or drag exactly once.
+            intent = .pan
             quickDrag = false
         } else {
             intent = .blocked
@@ -68,13 +75,20 @@ struct TouchMotion {
         return [.dragBegan(previous[0])]
     }
 
+    private func movementThreshold(at time: TimeInterval, mode: InputMode) -> CGFloat {
+        // Keep jitter tolerance for quick taps, double taps and direct touch.
+        // A deliberate, slow trackpad adjustment can be shorter than a tap's slop.
+        guard mode == .trackpad, !quickDrag else { return Self.tapSlop }
+        return time - began >= 0.08 ? 3 : 5
+    }
+
     mutating func move(_ points: [CGPoint], at time: TimeInterval, mode: InputMode) -> [Action] {
         guard points.count == previous.count, let first = points.first else { return [] }
         let last = previous[0]
         defer { previous = points }
         switch intent {
         case .single:
-            guard distance(first, origin[0]) >= Self.tapSlop else { return [] }
+            guard distance(first, origin[0]) >= movementThreshold(at: time, mode: mode) else { return [] }
             if quickDrag {
                 intent = .drag
                 return [.dragBegan(origin[0]), .pointer(first, timestamp: time, dragging: true)]
@@ -105,6 +119,9 @@ struct TouchMotion {
             return delta == .zero ? [] : [.scrollChanged(delta, timestamp: time)]
         case .viewport:
             return [viewport(from: previous, to: points)]
+        case .pan:
+            let delta = subtract(center(points), center(previous))
+            return delta == .zero ? [] : [.pan(delta)]
         case .remainder:
             if distance(first, origin[0]) >= Self.tapSlop { pendingRightClick = nil }
             return []
@@ -118,11 +135,14 @@ struct TouchMotion {
         var actions: [Action] = []
         switch intent {
         case .single:
-            if let first = points.first, time - began <= Self.tapDuration, distance(first, origin[0]) < Self.tapSlop {
+            guard let first = points.first else { break }
+            if mode == .trackpad, !quickDrag, distance(first, origin[0]) >= movementThreshold(at: time, mode: mode) {
+                actions = move(points, at: time, mode: mode)
+            } else if time - began <= Self.holdDuration, distance(first, origin[0]) < Self.tapSlop {
                 actions = [.click(first, 1)]
                 lastTap = (first, time)
             }
-        case .drag, .pointer, .viewport:
+        case .drag, .pointer, .viewport, .pan:
             actions = move(points, at: time, mode: mode)
             if intent == .drag { actions.append(.dragEnded) }
         case .pair:
@@ -170,8 +190,9 @@ struct TouchMotion {
     private func separation(_ points: [CGPoint]) -> CGFloat { distance(points[0], points[1]) }
 
     private func center(_ points: [CGPoint]) -> CGPoint {
-        guard points.count == 2 else { return points.first ?? .zero }
-        return CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2)
+        guard !points.isEmpty else { return .zero }
+        let sum = points.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
+        return CGPoint(x: sum.x / CGFloat(points.count), y: sum.y / CGFloat(points.count))
     }
 }
 

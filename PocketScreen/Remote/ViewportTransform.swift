@@ -68,19 +68,39 @@ struct ViewportTransform: Equatable {
                 y: min(max(0, pixel.y), max(0, framebuffer.height - 1)))
     }
 
+    var centerPixel: CGPoint {
+        framebufferPoint(CGPoint(x: viewport.width / 2, y: viewport.height / 2))
+    }
+
+    func isVisible(_ pixel: CGPoint) -> Bool {
+        scale > 0 && CGRect(origin: .zero, size: framebuffer).contains(pixel)
+            && CGRect(origin: .zero, size: viewport).contains(screenPoint(pixel))
+    }
+
+    /// Match Client uses two framebuffer pixels per Mac point. While typing,
+    /// aim for a 1:1 point scale, without zooming out an already magnified view.
+    mutating func focusForTyping(at pixel: CGPoint) {
+        guard scale > 0 else { return }
+        resizeAnchor = ResizeAnchor(pixel: clampedPixel(pixel), scale: max(0.5, scale))
+        applyResizeAnchor()
+    }
+
     mutating func resize(to size: CGSize, unoccluded: CGSize? = nil) {
         guard viewport != size || unoccludedViewport != unoccluded,
               size.width > 0, size.height > 0 else { return }
         if resizeAnchor == nil, zoom > 1, scale > 0 {
-            let center = CGPoint(x: viewport.width / 2, y: viewport.height / 2)
-            resizeAnchor = ResizeAnchor(pixel: framebufferPoint(center), scale: scale)
+            resizeAnchor = ResizeAnchor(pixel: centerPixel, scale: scale)
         }
         viewport = size
         unoccludedViewport = unoccluded
+        applyResizeAnchor()
+    }
+
+    private mutating func applyResizeAnchor() {
         guard let resizeAnchor, fitScale > 0 else { return }
         // Keyboard and unlock bars shorten the clip, without lowering the zoom ceiling.
         zoom = min(max(resizeAnchor.scale / fitScale, 1), maximumZoom)
-        align(resizeAnchor.pixel, to: CGPoint(x: size.width / 2, y: size.height / 2))
+        align(resizeAnchor.pixel, to: CGPoint(x: viewport.width / 2, y: viewport.height / 2))
     }
 
     mutating func magnify(by multiplier: CGFloat, around anchor: CGPoint) {

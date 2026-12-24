@@ -6,6 +6,16 @@ import Vision
 
 enum RenderPath { case standard, video }
 
+extension ConnectionPerformanceMode {
+    /// Every way of entering video, including a manual retry or an unlock,
+    /// must honor the selected bandwidth profile.
+    func configureVideo(_ config: inout VNCConfiguration, locked: Bool = false) {
+        config.enableHighPerformanceMode = prefersVideo && !locked
+        config.videoQualityMode = config.enableHighPerformanceMode ? .adaptive : .standard
+        config.highPerformanceBandwidth = self == .lowBandwidth ? .constrained : .full
+    }
+}
+
 /// Keep displaying the last complete picture through a config restart. A media
 /// offer precedes its first decoded picture and cannot make the new layer ready.
 struct CanvasPresentation: Equatable {
@@ -58,6 +68,27 @@ struct SessionRecovery {
     }
 }
 
+/// A brief I/O interruption can use the established transport's credentials
+/// once. EOF is ambiguous (the Mac may have explicitly dismissed the viewer).
+/// Keep this budget separate from changes to the user's display settings.
+struct NetworkRetryBudget {
+    private var spent = false
+    private var hasPicture = false
+
+    mutating func receivedPicture() { hasPicture = true }
+    mutating func replacingTransport() { hasPicture = false }
+
+    mutating func claim(after error: VNCProtocolError?) -> Bool {
+        guard hasPicture, !spent else { return false }
+        switch error {
+        case .timeout, .ioError:
+            spent = true
+            return true
+        default: return false
+        }
+    }
+}
+
 enum MatchClientViewport {
     /// Intersect the actual canvas with its own window. A transient bottom panel
     /// clips the canvas locally, so recover the uncovered height in that case.
@@ -69,7 +100,14 @@ enum MatchClientViewport {
     }
 
     static func target(for viewport: CGSize, isPad: Bool = false) -> RemoteDisplaySize? {
-        RemoteDisplaySize.matching(viewSize: viewport, expandsSmallWorkspaces: !isPad)
+        // A 1024-point desktop makes portrait controls tiny and nearly doubles
+        // the pixels to decode. Keep the vendor's alignment and codec limits.
+        if !isPad, viewport.height > viewport.width, viewport.width >= 1 {
+            let width = max(720, viewport.width)
+            let portrait = CGSize(width: width, height: viewport.height * (width / viewport.width))
+            return RemoteDisplaySize.matching(viewSize: portrait, expandsSmallWorkspaces: false)
+        }
+        return RemoteDisplaySize.matching(viewSize: viewport, expandsSmallWorkspaces: !isPad)
     }
 }
 

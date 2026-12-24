@@ -179,7 +179,11 @@ struct MacEditorView: View {
         } header: {
             Text(String(localized: "Display & Connection"))
         } footer: {
-            Text(String(localized: "Automatic mode uses smoother video when your Mac is unlocked."))
+            if profile.performanceMode == .lowBandwidth {
+                Text(String(localized: "Uses less bandwidth for video. Text may soften during motion."))
+            } else if profile.performanceMode == .autoHighPerformance {
+                Text(String(localized: "Automatic mode uses smoother video when your Mac is unlocked."))
+            }
         }
     }
 

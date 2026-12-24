@@ -11,6 +11,7 @@ struct RemoteCanvasView: UIViewRepresentable {
     let coveredBelow: Bool
     let fillingPassword: Bool
     let onInteraction: () -> Void
+    var keyboardVisible: Bool = false
 
     func makeUIView(context: Context) -> RemoteCanvas {
         RemoteCanvas(client: client)
@@ -19,7 +20,8 @@ struct RemoteCanvasView: UIViewRepresentable {
     func updateUIView(_ view: RemoteCanvas, context: Context) {
         view.configure(size: presentation.region.size, mode: mode, resetCounter: resetCounter,
                        allowsInput: allowsInput, generation: generation, coveredBelow: coveredBelow,
-                       fillingPassword: fillingPassword, onInteraction: onInteraction)
+                       fillingPassword: fillingPassword, keyboardVisible: keyboardVisible,
+                       onInteraction: onInteraction)
     }
 
     static func dismantleUIView(_ view: RemoteCanvas, coordinator: Void) {
@@ -39,6 +41,8 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     private var attached = false
     private weak var frameLayer: CALayer?
     private var viewportTransform = ViewportTransform(viewport: .zero, framebuffer: .zero)
+    private var beforeTyping: ViewportTransform?
+    private var lastPrimaryClick: CGPoint?
     private var pointer = CGPoint.zero
     private var scrollTarget = CGPoint.zero
     private var mode = InputMode.trackpad
@@ -59,6 +63,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     private lazy var wheel = UIPanGestureRecognizer(target: self, action: #selector(mouseWheel(_:)))
     private var coveredBelow = false
+    private var keyboardVisible = false
     private var fillingPassword = false
     private var contactObserver: TouchDownObserver?
 
@@ -122,17 +127,20 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
 
     func configure(size: CGSize, mode: InputMode, resetCounter: Int, allowsInput: Bool,
                    generation: UInt64 = 0, coveredBelow: Bool = false, fillingPassword: Bool = false,
+                   keyboardVisible: Bool = false,
                    onInteraction: @escaping () -> Void) {
         if !attached {
             attached = true
             observeCursor()
         }
-        if self.coveredBelow != coveredBelow { setNeedsLayout() }
+        if self.coveredBelow != coveredBelow || self.keyboardVisible != keyboardVisible { setNeedsLayout() }
         self.coveredBelow = coveredBelow
+        self.keyboardVisible = keyboardVisible
         self.fillingPassword = fillingPassword
         self.onInteraction = onInteraction
         if motion.generation != generation {
             suspendInput(send: false)
+            lastPrimaryClick = nil
             motion.setGeneration(generation)
         } else if self.mode != mode || (self.allowsInput && !allowsInput) {
             suspendInput()
@@ -149,6 +157,8 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         }
         if viewportTransform.framebuffer != size {
             if viewportTransform.framebuffer == .zero { pointer = CGPoint(x: size.width / 2, y: size.height / 2) }
+            beforeTyping?.framebuffer = size
+            lastPrimaryClick = nil
             accessibilityValue = size == .zero ? nil : "\(Int(size.width)) × \(Int(size.height))"
             viewportTransform.framebuffer = size
             pointer = viewportTransform.clampedPixel(pointer)
@@ -157,6 +167,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         if self.resetCounter != resetCounter {
             self.resetCounter = resetCounter
             viewportTransform.reset()
+            beforeTyping?.reset()
             edgeVelocity = .zero
             reconcileDisplayLink()
             geometryChanged = true
@@ -180,6 +191,19 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             client.updateViewport(size, scene: window.windowScene)
         } else {
             unoccluded = nil
+        }
+        // SwiftUI can deliver several layout passes during a single keyboard
+        // transition. Save the original viewport only once and keep subsequent
+        // user pans/zooms intact until dismissal. Unlock controls never focus.
+        let clipped = unoccluded.map { $0.height > bounds.height + 1 } ?? false
+        if keyboardVisible, clipped, beforeTyping == nil, viewportTransform.scale > 0 {
+            beforeTyping = viewportTransform
+            let focus = lastPrimaryClick.flatMap { viewportTransform.isVisible($0) ? $0 : nil } ?? pointer
+            let anchor = viewportTransform.isVisible(focus) ? focus : viewportTransform.centerPixel
+            viewportTransform.focusForTyping(at: anchor)
+        } else if let beforeTyping, !keyboardVisible || !clipped {
+            viewportTransform = beforeTyping
+            self.beforeTyping = nil
         }
         viewportTransform.resize(to: bounds.size, unoccluded: unoccluded)
         layoutSurface()
@@ -337,6 +361,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             if wasEmpty, viewportTransform.frame.contains(points[0]) {
                 pointer = viewportTransform.framebufferPoint(points[0])
                 heldMask = event?.buttonMask.contains(.secondary) == true ? 4 : 1
+                lastPrimaryClick = heldMask == 1 ? pointer : nil
                 sendPointer(mask: heldMask)
             }
         } else {
@@ -420,17 +445,23 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             switch action {
             case .click(let location, let mask):
                 if mode == .directTouch {
-                    guard viewportTransform.frame.contains(location) else { continue }
+                    guard bounds.contains(location), viewportTransform.frame.contains(location) else { continue }
                     pointer = viewportTransform.framebufferPoint(location)
                     showTap(at: location)
+                } else if !prepareTrackpadTarget() {
+                    continue
                 }
+                lastPrimaryClick = mask == 1 ? pointer : nil
                 sendPointer(mask: mask)
                 sendPointer(mask: 0)
             case .dragBegan(let location):
                 if mode == .directTouch {
-                    guard viewportTransform.frame.contains(location) else { continue }
+                    guard bounds.contains(location), viewportTransform.frame.contains(location) else { continue }
                     pointer = viewportTransform.framebufferPoint(location)
+                } else if !prepareTrackpadTarget() {
+                    continue
                 }
+                lastPrimaryClick = nil
                 showTap(at: viewportTransform.screenPoint(pointer))
                 heldMask = 1
                 sendPointer(mask: heldMask)
@@ -441,6 +472,9 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 if mode == .directTouch {
                     pointer = viewportTransform.framebufferPoint(point)
                 } else {
+                    if !dragging && !viewportTransform.isVisible(pointer) {
+                        pointer = viewportTransform.centerPixel
+                    }
                     let delta = trackpad.displacement(to: point, at: timestamp)
                     let scale = viewportTransform.scale
                     let destination = CGPoint(x: pointer.x + delta.x / scale, y: pointer.y + delta.y / scale)
@@ -456,6 +490,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                 }
                 sendPointer(mask: heldMask)
             case .scrollBegan(let at, let delta, let time):
+                if mode == .trackpad && !prepareTrackpadTarget() { continue }
                 let target = mode == .directTouch ? viewportTransform.framebufferPoint(at) : pointer
                 beginScroll(at: target, delta: delta, time: time)
             case .scrollChanged(let delta, let time):
@@ -469,8 +504,23 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
             case .viewport(let from, let to, let multiplier):
                 viewportTransform.magnify(by: multiplier, from: from, to: to)
                 layoutSurface()
+            case .pan(let delta):
+                guard viewportTransform.zoom > 1 else { continue }
+                viewportTransform.translate(by: delta)
+                layoutSurface()
             }
         }
+    }
+
+    /// A pinch or local pan can leave the remote pointer outside the clip.
+    /// Consume the first tap to reveal it locally, without clicking a hidden target.
+    private func prepareTrackpadTarget() -> Bool {
+        guard !viewportTransform.isVisible(pointer) else { return true }
+        pointer = viewportTransform.centerPixel
+        motion.forgetLastTap()
+        updateCursorPosition()
+        showTap(at: viewportTransform.screenPoint(pointer))
+        return false
     }
 
     private func sendPointer(mask: UInt8) {
@@ -485,6 +535,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
     }
 
     private func beginScroll(at target: CGPoint, delta: CGPoint, time: TimeInterval) {
+        lastPrimaryClick = nil
         pointer = target
         scrollTarget = target
         let sample = scroll.begin(delta, at: time)

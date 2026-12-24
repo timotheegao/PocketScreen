@@ -47,19 +47,53 @@ struct TouchMotionTests {
         var touch = TouchMotion()
         touch.setGeneration(1)
         _ = touch.touchDown([.zero], at: 0)
-        #expect(touch.hold(at: 0.22).isEmpty)
-        #expect(touch.hold(at: 0.24) == [.dragBegan(.zero)])
+        #expect(touch.hold(at: 0.26).isEmpty)
+        #expect(touch.hold(at: 0.36) == [.dragBegan(.zero)])
         touch.setGeneration(1)
         #expect(touch.isDragging)
         touch.setGeneration(2)
         #expect(!touch.isDragging)
-        #expect(touch.hold(at: 0.3).isEmpty)
+        #expect(touch.hold(at: 0.38).isEmpty)
         #expect(touch.touchUp([.zero], remaining: [], at: 0.4, mode: .directTouch).isEmpty)
         _ = touch.touchDown([.zero], at: 0.5)
         _ = touch.touchUp([.zero], remaining: [], at: 0.55, mode: .trackpad)
         touch.setGeneration(3)
         _ = touch.touchDown([.zero], at: 0.6)
         #expect(touch.move([CGPoint(x: 4, y: 0)], at: 0.61, mode: .trackpad).isEmpty)
+    }
+
+    @Test func aSlowTrackpadAdjustmentNeverEndsWithAClick() {
+        let endpoint = CGPoint(x: 4, y: 0)
+        var touch = TouchMotion()
+        _ = touch.touchDown([.zero], at: 0)
+        #expect(touch.move([endpoint], at: 0.12, mode: .trackpad) ==
+                [.pointer(endpoint, timestamp: 0.12, dragging: false)])
+        #expect(!touch.canHold)
+        #expect(touch.touchUp([endpoint], remaining: [], at: 0.16, mode: .trackpad).isEmpty)
+        _ = touch.touchDown([.zero], at: 0.5)
+        #expect(touch.touchUp([endpoint], remaining: [], at: 0.62, mode: .trackpad) ==
+                [.pointer(endpoint, timestamp: 0.62, dragging: false)])
+        _ = touch.touchDown([.zero], at: 1)
+        #expect(touch.touchUp([endpoint], remaining: [], at: 1.12, mode: .directTouch) == [.click(endpoint, 1)])
+        _ = touch.touchDown([.zero], at: 2)
+        #expect(touch.touchUp([.zero], remaining: [], at: 2.30, mode: .trackpad) == [.click(.zero, 1)])
+    }
+
+    @Test func threeFingerPanCancelsScrollAndNeverClicksOnLift() {
+        for mode in [InputMode.trackpad, .directTouch] {
+            var touch = TouchMotion()
+            let contacts = [CGPoint(x: 0, y: 8), CGPoint(x: 30, y: 8), CGPoint(x: 60, y: 8)]
+            _ = touch.touchDown([.zero, CGPoint(x: 30, y: 0)], at: 0)
+            _ = touch.move(Array(contacts.prefix(2)), at: 0.01, mode: mode)
+            #expect(touch.touchDown(contacts, at: 0.02) == [.scrollCancelled])
+            let moved = contacts.map { CGPoint(x: $0.x + 15, y: $0.y - 2) }
+            #expect(touch.move(moved, at: 0.04, mode: mode) == [.pan(CGPoint(x: 15, y: -2))])
+            #expect(touch.touchUp(moved, remaining: [moved[0]], at: 0.05, mode: mode).isEmpty)
+            #expect(touch.touchUp([moved[0]], remaining: [], at: 0.06, mode: mode).isEmpty)
+            _ = touch.touchDown(contacts, at: 0.3)
+            #expect(touch.touchUp(moved, remaining: [], at: 0.31, mode: mode) == [.pan(CGPoint(x: 15, y: -2))])
+            #expect(touch.cancel().isEmpty)
+        }
     }
 
     @Test func pairPanRemainsScrollingThroughPinchAndConsumesLastDelta() {

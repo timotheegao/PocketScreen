@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		AB7629B465310F387803C19D /* DesktopActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C741904188A30DCE3428D3B /* DesktopActions.swift */; };
 		00F1B7E1EAEFDC334057C422 /* RemoteDesktopScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01FDD3BF8D71D12CC7EC828E /* RemoteDesktopScreen.swift */; };
 		03B976976E859F28C2D85D6B /* RFBPreflightClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 096AE7BE6A22F1E6992FFF92 /* RFBPreflightClient.swift */; };
 		054A93D35DB787E801A6CB92 /* swift-nio-transport-services.txt in Resources */ = {isa = PBXBuildFile; fileRef = 6DF154F57578BA200FE812D1 /* swift-nio-transport-services.txt */; };
@@ -79,6 +80,7 @@
 
 /* Begin PBXFileReference section */
 		01E125FD46225E0676AD0E29 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		4C741904188A30DCE3428D3B /* DesktopActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopActions.swift; sourceTree = "<group>"; };
 		01FDD3BF8D71D12CC7EC828E /* RemoteDesktopScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopScreen.swift; sourceTree = "<group>"; };
 		0737C28F1F7EEFF465B2652D /* swift-collections.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "swift-collections.txt"; sourceTree = "<group>"; };
 		0764682198DF5EE10EFBF0F9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -198,6 +200,7 @@
 				D0F8AD93CFB253DF4402D75B /* ConnectionDetailsView.swift */,
 				981E7696328608175136F2E3 /* DesktopFixture.swift */,
 				E1086937C702198A60B0B6BD /* RemoteCanvasView.swift */,
+				4C741904188A30DCE3428D3B /* DesktopActions.swift */,
 				01FDD3BF8D71D12CC7EC828E /* RemoteDesktopScreen.swift */,
 				4085F82427A489EDF54E538B /* RemoteKeyboardResponderView.swift */,
 				EEADB7132B34BB23971A3057 /* TouchMotion.swift */,
@@ -475,6 +478,7 @@
 				69F4D0E2274832066298A96B /* PreciseScroll.swift in Sources */,
 				03B976976E859F28C2D85D6B /* RFBPreflightClient.swift in Sources */,
 				56B7F3ABB2B902685F4B6E51 /* RemoteCanvasView.swift in Sources */,
+				AB7629B465310F387803C19D /* DesktopActions.swift in Sources */,
 				00F1B7E1EAEFDC334057C422 /* RemoteDesktopScreen.swift in Sources */,
 				F26A0AE0E544ED745A3A0208 /* RemoteKeyboardResponderView.swift in Sources */,
 				1127C65785EFD500E259D94A /* RemoteSessionClient.swift in Sources */,
@@ -602,7 +606,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -616,7 +620,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LM_SKIP_METADATA_EXTRACTION = YES;
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -663,7 +667,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -683,7 +687,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LM_SKIP_METADATA_EXTRACTION = YES;
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

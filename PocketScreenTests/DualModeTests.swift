@@ -81,6 +81,50 @@ struct DualModeTests {
         #expect(!media)
     }
 
+    @Test func networkRedialOnlyFollowsAUsableTransportAndNeverLoops() {
+        for error in [VNCProtocolError.timeout, .ioError("Network unavailable")] {
+            var budget = NetworkRetryBudget()
+            let beforeFirstPicture = budget.claim(after: error)
+            #expect(!beforeFirstPicture)
+            budget.receivedPicture()
+            budget.replacingTransport()
+            let beforeReplacementPicture = budget.claim(after: error)
+            #expect(!beforeReplacementPicture)
+            budget.receivedPicture()
+            let recovered = budget.claim(after: error)
+            #expect(recovered)
+            budget.replacingTransport()
+            budget.receivedPicture()
+            let repeated = budget.claim(after: error)
+            #expect(!repeated)
+        }
+        let terminal: [VNCProtocolError?] = [nil, .connectionClosed, .authenticationFailed("Denied"),
+                                             .protocolViolation("Rejected"), .unsupportedVersion]
+        for error in terminal {
+            var budget = NetworkRetryBudget()
+            budget.receivedPicture()
+            let accepted = budget.claim(after: error)
+            #expect(!accepted)
+        }
+    }
+
+    @Test func constrainedVideoSurvivesLockAndReenableWithoutChangingSizing() {
+        var config = VNCConfiguration(displaySizingMode: .remoteDisplay)
+        let mode = ConnectionPerformanceMode.lowBandwidth
+        mode.configureVideo(&config)
+        #expect(config.enableHighPerformanceMode && config.videoQualityMode == .adaptive)
+        #expect(config.highPerformanceBandwidth == .constrained)
+        mode.configureVideo(&config, locked: true)
+        #expect(!config.enableHighPerformanceMode && config.videoQualityMode == .standard)
+        mode.configureVideo(&config)
+        #expect(config.videoQualityMode == .adaptive && config.highPerformanceBandwidth == .constrained)
+        #expect(config.displaySizingMode == .remoteDisplay)
+        ConnectionPerformanceMode.autoHighPerformance.configureVideo(&config)
+        #expect(config.enableHighPerformanceMode && config.highPerformanceBandwidth == .full)
+        ConnectionPerformanceMode.standard.configureVideo(&config)
+        #expect(!config.enableHighPerformanceMode && config.videoQualityMode == .standard)
+    }
+
     @Test func safeViewportIgnoresKeyboardAndQuantizesBothOrientations() throws {
         let safe = CGRect(x: 0, y: 62, width: 402, height: 780)
         let portrait = CGRect(x: 0, y: 114, width: 402, height: 728)
@@ -91,6 +135,10 @@ struct DualModeTests {
         let landscape = MatchClientViewport.size(canvas: CGRect(x: 0, y: 52, width: 874, height: 340),
                                                 safeWindow: CGRect(x: 62, y: 0, width: 750, height: 380), coveredBelow: false)
         #expect(landscape == CGSize(width: 750, height: 328))
+        let portraitTarget = try #require(MatchClientViewport.target(for: canvas))
+        #expect(portraitTarget.pointWidth == 720 && portraitTarget.pointHeight == 1304)
+        #expect(portraitTarget.pixelWidth == 1440 && portraitTarget.pixelHeight == 2608)
+        #expect(MatchClientViewport.target(for: landscape) == RemoteDisplaySize.matching(viewSize: landscape))
         for viewport in [canvas, landscape] {
             let size = try #require(MatchClientViewport.target(for: viewport))
             #expect(size.pixelWidth == size.pointWidth * 2 && size.pixelHeight == size.pointHeight * 2)

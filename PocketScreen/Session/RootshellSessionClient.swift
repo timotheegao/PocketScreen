@@ -18,6 +18,8 @@ final class RootshellSessionClient: RemoteSessionClient {
     @ObservationIgnored private var heldKeys: [UInt32] = []
     @ObservationIgnored private var scrollStream = PreciseScroll()
     @ObservationIgnored private var recovery = SessionRecovery()
+    @ObservationIgnored private var networkRetry = NetworkRetryBudget()
+    @ObservationIgnored private var pendingNetworkRetry = false
     @ObservationIgnored private var connectionID = UUID()
     private var canvasActive = true
     @ObservationIgnored private var viewportTarget: RemoteDisplaySize?
@@ -41,6 +43,7 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     var state: RemoteConnectionState { status }
     var reportsLoginWindow: Bool? { session?.reportsLoginWindow }
+    var showsLoginPrompt: Bool { reportsLoginWindow == true || session?.loginPasswordPromptPending == true }
     var isInputReady: Bool {
         guard canvasActive, status == .connected, let session else { return false }
         return session.isHighPerformanceMode
@@ -147,6 +150,16 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func transition(_ wire: VNCConnectionState, session active: VNCSession) {
         guard session === active else { return }
         let authFailed = if case .authenticationFailed = active.lastError { true } else { false }
+        if wire == .disconnected, state == .connected, networkRetry.claim(after: active.lastError) {
+            // The dead socket has already retired its input queue. Drop local
+            // holds as well and invalidate unlock tasks before any redial.
+            releaseInput(active)
+            invalidateTransport()
+            status = .reconnecting(toStandard: false)
+            pendingNetworkRetry = true
+            if canvasActive { redial(active) }
+            return
+        }
         let next = SessionRecovery.state(for: wire, standardTarget: active.configuration.videoQualityMode == .standard,
                                          authenticationFailed: authFailed)
         switch next {
@@ -167,6 +180,15 @@ final class RootshellSessionClient: RemoteSessionClient {
         }
     }
 
+    private func redial(_ active: VNCSession) {
+        pendingNetworkRetry = false
+        guard active.retryConnection() else {
+            retireSession(terminal: .disconnected)
+            return
+        }
+        armReconnectDeadline(active)
+    }
+
     private func armReconnectDeadline(_ active: VNCSession) {
         reconnectDeadline?.cancel()
         guard canvasActive else { return }
@@ -181,6 +203,7 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     private func invalidateTransport() {
         reconnectDeadline?.cancel()
+        networkRetry.replacingTransport()
         attemptGeneration &+= 1
         displayCheck?.cancel()
         mediaDeadline?.cancel()
@@ -219,6 +242,7 @@ final class RootshellSessionClient: RemoteSessionClient {
             return
         }
         if isInputReady {
+            networkRetry.receivedPicture()
             mediaDeadline?.cancel()
             mediaDeadline = nil
         } else if mediaDeadline == nil {
@@ -258,22 +282,39 @@ final class RootshellSessionClient: RemoteSessionClient {
         return active.reconnect(with: config)
     }
 
+    var canRetryHighPerformance: Bool {
+        performanceMode.prefersVideo && isInputReady && !showsLoginPrompt &&
+            session?.configuration.videoQualityMode == .standard
+    }
+
+    private func retryVideo(on active: VNCSession) -> Bool {
+        var config = active.configuration
+        performanceMode.configureVideo(&config)
+        return active.reconnect(with: config)
+    }
+
+    @discardableResult
+    func retryHighPerformance() -> Bool {
+        guard let session, canRetryHighPerformance, retryVideo(on: session) else { return false }
+        // A deliberate retry supersedes any outstanding unlock probe.
+        recovery.fellBackForMedia()
+        return true
+    }
+
     @discardableResult
     func setModes(performance: ConnectionPerformanceMode, sizing: DisplaySizingMode) -> Bool {
         guard let active = session, state == .connected, active.connectionState.isConnected else { return false }
         guard performance != performanceMode || sizing != displaySizingMode else { return true }
         var config = active.configuration
         if performance != performanceMode {
-            config.enableHighPerformanceMode = performance == .autoHighPerformance && !lockIndicated
-            config.videoQualityMode = config.enableHighPerformanceMode ? .adaptive : .standard
-            config.highPerformanceBandwidth = .full
+            performance.configureVideo(&config, locked: showsLoginPrompt)
         }
         config.displaySizingMode = sizing == .physical ? .remoteDisplay : .matchClient
-        let locked = lockIndicated
+        let locked = showsLoginPrompt
         guard active.reconnect(with: config) else { return false }
         if performance != performanceMode {
             recovery = SessionRecovery()
-            if performance == .autoHighPerformance && locked { recovery.fellBackForLock() }
+            if performance.prefersVideo && locked { recovery.fellBackForLock() }
         }
         performanceMode = performance
         displaySizingMode = sizing
@@ -297,6 +338,11 @@ final class RootshellSessionClient: RemoteSessionClient {
         if active {
             session.reconcileDisplayPresentation()
             session.suspendsRemoteDisplaySizeUpdates = false
+            if pendingNetworkRetry {
+                redial(session)
+                return
+            }
+            if isInputReady { networkRetry.receivedPicture() }
             scheduleDisplayCheck(session)
             if case .reconnecting = state { armReconnectDeadline(session) }
             else if state == .connected && !isInputReady { armMediaDeadline(session) }
@@ -332,7 +378,8 @@ final class RootshellSessionClient: RemoteSessionClient {
               active.reportsLoginWindow != true, let picture = active.transportPicture else { return }
         let target = displaySizingMode == .matchClient && supportsResize(active)
             ? viewportTarget : nil
-        guard recovery.mayUpgradeAfterUnlock || (target != nil && approvedTarget != target) else { return }
+        guard active.loginPasswordPromptPending || recovery.mayUpgradeAfterUnlock ||
+              (target != nil && approvedTarget != target) else { return }
         let check = DisplayCheck(target: target, reportedLock: active.reportsLoginWindow, picture: picture,
                                  prompted: active.loginPasswordPromptPending)
         guard force || check != lastCheck else { return }
@@ -360,13 +407,10 @@ final class RootshellSessionClient: RemoteSessionClient {
     private func applyDesktopConfirmation(_ active: VNCSession) {
         guard canvasActive, session === active, state == .connected, active.connectionState.isConnected,
               active.reportsLoginWindow != true, active.transportPicture != nil else { return }
-        if performanceMode == .autoHighPerformance && recovery.takeUnlockUpgrade() {
-            var config = active.configuration
-            config.enableHighPerformanceMode = true
-            config.videoQualityMode = .adaptive
-            config.highPerformanceBandwidth = .full
-            if active.reconnect(with: config) { return }
-        }
+        // A visual login hint may outlive the lock. Only clear it after a
+        // positive desktop check or explicit user confirmation. This sends no input.
+        if active.loginPasswordPromptPending { active.consumeLoginPasswordPromptRequest() }
+        if performanceMode.prefersVideo, recovery.takeUnlockUpgrade(), retryVideo(on: active) { return }
         if displaySizingMode == .matchClient, supportsResize(active),
            let target = viewportTarget {
             approvedTarget = target
@@ -382,14 +426,13 @@ final class RootshellSessionClient: RemoteSessionClient {
         try Task.checkCancellation()
         guard connectionID == generation else { throw CancellationError() }
         retiring = nil
-        let configuration = VNCConfiguration(
-            enableHighPerformanceMode: performanceMode == .autoHighPerformance,
-            videoQualityMode: performanceMode == .autoHighPerformance ? .adaptive : .standard,
+        var configuration = VNCConfiguration(
             displaySizingMode: displaySizingMode == .matchClient ? .matchClient : .remoteDisplay, displayCount: 1,
             displayMode: .oneDisplay, enableRemoteAudio: false, promptForLoginPasswordAtLoginWindow: true,
             remoteSystem: .mac, targetFrameRate: 60, enableProtocolTrace: false,
             reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0), securityPolicy: policy
         )
+        performanceMode.configureVideo(&configuration)
         let session = VNCSession(configuration: configuration)
         self.session = session
         self.endpoint = endpoint
@@ -460,6 +503,26 @@ final class RootshellSessionClient: RemoteSessionClient {
 
     func flushInput() async { await session?.flushPendingInput() }
 
+    private var canTransferClipboard: Bool {
+        !Task.isCancelled && isInputReady && !showsLoginPrompt
+    }
+
+    func sendClipboardText(_ text: String) async -> Bool {
+        guard canTransferClipboard, let session, !text.isEmpty, text.utf8.count <= 1_048_576 else { return false }
+        let generation = attemptGeneration
+        let sent = await session.writeClipboardText(text)
+        return sent && canTransferClipboard && self.session === session && attemptGeneration == generation
+    }
+
+    func receiveClipboardText() async -> String? {
+        guard canTransferClipboard, let session else { return nil }
+        let generation = attemptGeneration
+        guard let text = await session.readAppleClipboardText(),
+              canTransferClipboard, self.session === session, attemptGeneration == generation,
+              !text.isEmpty, text.utf8.count <= 1_048_576 else { return nil }
+        return text
+    }
+
     func disconnect() {
         retireSession(terminal: .disconnected)
     }
@@ -493,6 +556,8 @@ final class RootshellSessionClient: RemoteSessionClient {
         viewportTarget = nil
         canvasActive = true
         recovery = .init()
+        networkRetry = .init()
+        pendingNetworkRetry = false
         status = terminal
     }
 

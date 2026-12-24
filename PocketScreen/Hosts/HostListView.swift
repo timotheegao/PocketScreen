@@ -28,6 +28,7 @@ struct HostListView: View {
     @State private var managedProfile: MacProfile?
     @State private var pendingRemoval: MacProfile?
     @State private var connectAfterDismiss: (() -> Void)?
+    @State private var retryProfile: MacProfile?
 
     var body: some View {
         NavigationStack {
@@ -104,11 +105,22 @@ struct HostListView: View {
             }) { sheet in
                 sheetContent(sheet)
             }
-            .fullScreenCover(item: $model.remote, onDismiss: { model.closeRemote() }) { profile in
+            .fullScreenCover(item: $model.remote, onDismiss: {
+                model.closeRemote()
+                let retry = retryProfile
+                retryProfile = nil
+                if let retry, scenePhase == .active { start(retry) }
+            }) { profile in
                 RemoteDesktopScreen(client: model.session, profile: profile, credentials: model.credentials,
                                     fixture: model.session as? RecordingMockSessionClient,
                                     saveModes: { try model.saveModes(for: profile.id, performance: $0, sizing: $1) },
-                                    close: model.closeRemote)
+                                    reconnect: {
+                                        var retry = profile
+                                        retry.performanceMode = model.session.performanceMode
+                                        retry.displaySizingMode = model.session.displaySizingMode
+                                        retryProfile = retry
+                                        model.closeRemote()
+                                    }, close: model.closeRemote)
             }
             .alert(model.connectionIssue?.title ?? String(localized: "Couldn’t Complete the Action"), isPresented: Binding(
                 get: { model.error != nil || model.connectionIssue != nil }, set: { if !$0 { model.dismissError() } }
