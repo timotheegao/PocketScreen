@@ -14,6 +14,7 @@ struct RemoteDesktopScreen: View {
     @State private var mode: InputMode
     @State private var keyboard: RemoteKeyboard
     @State private var keyboardVisible = false
+    @State private var accessoryOverlap: CGFloat = 0
     @State private var controlsVisible = true
     @State private var windowControlInsets = EdgeInsets()
     @State private var unlockVisible = false
@@ -74,7 +75,8 @@ struct RemoteDesktopScreen: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .frame(width: available.size.width, height: available.size.height)
+                .frame(width: available.size.width,
+                       height: max(0, available.size.height - (keyboardVisible ? accessoryOverlap : 0)))
                 .clipped()
                 .overlay(alignment: .top) {
                     if case .reconnecting(let standard) = client.state {
@@ -127,9 +129,12 @@ struct RemoteDesktopScreen: View {
             }
         }
         .background(Color(red: 0.055, green: 0.065, blue: 0.09).ignoresSafeArea())
-        .overlay(alignment: .topLeading) {
+        // Anchor the measurement to the available area, outside the adjusted
+        // canvas. Shrinking the canvas must not feed back into its own inset.
+        .overlay(alignment: .bottomLeading) {
             RemoteKeyboardResponderView(keyboard: keyboard, visible: keyboardVisible && readyForInteraction,
-                                        onInput: cancelFill, acceptsHardwareInput: readyForInteraction && !unlockVisible && fill == nil)
+                                        onInput: cancelFill, acceptsHardwareInput: readyForInteraction && !unlockVisible && fill == nil,
+                                        onAccessoryOverlap: { accessoryOverlap = $0 })
                 .frame(width: 1, height: 1).allowsHitTesting(false)
         }
     }

@@ -494,21 +494,38 @@ final class PocketScreenUITests: XCTestCase {
         if UIDevice.current.userInterfaceIdiom == .pad {
             let point = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.51))
             point.click()
-            waitForEvent("pointer:1:", in: app)
-            let afterClick = eventLog(app)
+            let events = app.staticTexts["fixture.events"]
+            let released = NSPredicate(format: "label MATCHES %@", ".*pointer:1:[^ ]+ pointer:0:.*")
+            expectation(for: released, evaluatedWith: events)
+            waitForExpectations(timeout: 5)
+            let afterClick = events.label
+            guard let clickRelease = afterClick.split(separator: " ").last(where: { $0.hasPrefix("pointer:0:") })
+            else { return XCTFail("Missing click release: \(afterClick)") }
+
+            let moved = NSPredicate { _, _ in
+                events.label.dropFirst(afterClick.count).split(separator: " ").contains {
+                    $0.hasPrefix("pointer:0:") && $0 != clickRelease
+                }
+            }
             let destination = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.49))
             destination.hover()
-            // UIKit may deliver the hover update when the wheel first activates the pointer.
-            // The wheel handler emits scroll events only. A new pointer packet at a different
-            // coordinate therefore exercises independent, button-free motion over the canvas.
+            // Allow the first hover to arrive before the canvas starts suppressing
+            // pointer updates during a wheel gesture.
+            _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 1)
             for delta in [54.0, -54.0] where !eventLog(app).contains("scroll:") {
                 destination.scroll(byDeltaX: 0, deltaY: delta)
             }
-            waitForEvent("scroll:", in: app)
-            let moves = String(eventLog(app).dropFirst(afterClick.count))
-            let clickRelease = afterClick.split(separator: " ").last { $0.hasPrefix("pointer:0:") }
-            XCTAssertTrue(moves.split(separator: " ").contains { $0.hasPrefix("pointer:0:") && $0 != clickRelease },
-                          "Hover produced no new remote coordinate: \(moves)")
+            let scrollEnded = NSPredicate(format: "label MATCHES %@", ".*scroll:[^ ]+:4( .*)?")
+            expectation(for: scrollEnded, evaluatedWith: events)
+            waitForExpectations(timeout: 5)
+            if !moved.evaluate(with: nil) {
+                // Some simulators activate the pointer on the first wheel gesture.
+                // Move away from both its target and the original click after phase .ended.
+                canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.55)).hover()
+            }
+            let hover = XCTNSPredicateExpectation(predicate: moved, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [hover], timeout: 5), .completed,
+                           "Hover produced no new remote coordinate: \(events.label)")
             point.rightClick()
             waitForEvent("pointer:4:", in: app)
         }
@@ -796,7 +813,9 @@ final class PocketScreenUITests: XCTestCase {
         // While rotating, the keyboard accessibility tree can still have keys
         // in its own (0,0)-based coordinates. Require the docked layout to settle.
         let settled = NSPredicate { _, _ in
-            guard keyboard.exists, q.exists, q.isHittable, escape.isHittable else { return false }
+            // The Pinyin candidate strip may temporarily capture key hit testing.
+            // Use the actual Q frame for geometry and verify Escape independently.
+            guard keyboard.exists, q.exists, escape.isHittable else { return false }
             let key = q.frame
             return !key.isEmpty && keyboard.frame.contains(CGPoint(x: key.midX, y: key.midY))
                 && canvas.frame.maxY <= min(shift.frame.minY, escape.frame.minY) + 1

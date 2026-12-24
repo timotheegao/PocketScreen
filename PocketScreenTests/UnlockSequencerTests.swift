@@ -31,6 +31,16 @@ struct UnlockSequencerTests {
         #expect(client.events == ["down:61", "up:61"])
     }
 
+    @Test func rotatedKeyboardReservesOnlyTheMissingAccessoryInset() {
+        let window = CGRect(x: 0, y: 0, width: 834, height: 1210)
+        let bar = CGRect(x: 0, y: 818, width: 834, height: 52)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 870, bar: bar, windowBounds: window) == 52)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 830, bar: bar, windowBounds: window) == 12)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 818, bar: bar, windowBounds: window) == 0)
+        let floating = CGRect(x: 42, y: 432, width: 340, height: 99)
+        #expect(RemoteKeyField.dockedOverlap(bottom: 870, bar: floating, windowBounds: window) == 0)
+    }
+
     @Test func hardwareFocusRequiresAKeyboardAndAnInteractiveCanvas() {
         let client = RecordingMockSessionClient(drawDesktop: false)
         let field = RemoteKeyField(keyboard: RemoteKeyboard(client: client))

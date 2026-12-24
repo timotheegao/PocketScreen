@@ -7,6 +7,7 @@ struct RemoteKeyboardResponderView: UIViewRepresentable {
     let visible: Bool
     let onInput: () -> Void
     var acceptsHardwareInput = false
+    var onAccessoryOverlap: (CGFloat) -> Void = { _ in }
 
     func makeUIView(context: Context) -> RemoteKeyField {
         RemoteKeyField(keyboard: keyboard)
@@ -14,10 +15,12 @@ struct RemoteKeyboardResponderView: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteKeyField, context: Context) {
         view.onInput = onInput
+        view.onAccessoryOverlap = onAccessoryOverlap
         view.configureFocus(requested: visible, allowsHardware: acceptsHardwareInput)
     }
 
     static func dismantleUIView(_ view: RemoteKeyField, coordinator: Void) {
+        view.onAccessoryOverlap = { _ in }
         view.configureFocus(requested: false, allowsHardware: false)
     }
 }
@@ -34,6 +37,9 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
     private var pressOrder: [UIKeyboardHIDUsage] = []
     var onInput: () -> Void = {}
     var wantsFocus = false
+    var onAccessoryOverlap: (CGFloat) -> Void = { _ in }
+    private var pendingMeasurement = false
+    private var lastOverlap: CGFloat = 0
     private var softwareRequested = false
     private var capturesHardware = false
     private var hardwareOnly = false
@@ -50,6 +56,11 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
                 guard let self, isFirstResponder else { return }
                 reloadInputViews()
             }
+        }
+        accessory.onLayout = { [weak self] in self?.scheduleMeasurement() }
+        for name in [UIResponder.keyboardDidChangeFrameNotification, UIResponder.keyboardDidShowNotification,
+                     UIResponder.keyboardDidHideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameChanged), name: name, object: nil)
         }
         shortcutBar = accessory
         inputAccessoryView = accessory
@@ -80,6 +91,45 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
         applyFocus()
     }
 
+    @objc nonisolated private func keyboardFrameChanged() {
+        Task { @MainActor [weak self] in self?.scheduleMeasurement() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scheduleMeasurement()
+    }
+
+    // Some iPad rotations update the SwiftUI keyboard safe area before UIKit
+    // repositions the accessory. Reconcile only the residual overlap, never a
+    // second full keyboard height, and leave floating keyboards alone.
+    static func dockedOverlap(bottom: CGFloat, bar: CGRect, windowBounds: CGRect) -> CGFloat {
+        guard !bar.isEmpty, bar.intersection(windowBounds).width >= windowBounds.width * 0.9,
+              bar.minY > windowBounds.minY, bar.minY < bottom else { return 0 }
+        return min(bar.height, (bottom - bar.minY).rounded(.up))
+    }
+
+    private func scheduleMeasurement() {
+        guard !pendingMeasurement else { return }
+        pendingMeasurement = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            pendingMeasurement = false
+            var overlap: CGFloat = 0
+            if softwareRequested, isFirstResponder, let window, let bar = shortcutBar,
+               let keyboardWindow = bar.window, !bar.isHidden {
+                let rect = bar.convert(bar.bounds, to: keyboardWindow)
+                let frame = window.convert(rect, from: keyboardWindow)
+                let bottom = convert(bounds, to: window).maxY
+                overlap = Self.dockedOverlap(bottom: bottom, bar: frame, windowBounds: window.bounds)
+            }
+            if overlap != lastOverlap {
+                lastOverlap = overlap
+                onAccessoryOverlap(overlap)
+            }
+        }
+    }
+
     @objc nonisolated private func keyboardChanged() {
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -102,6 +152,7 @@ final class RemoteKeyField: UITextField, UITextFieldDelegate {
         }
         wantsFocus = requested || capture
         applyFocus()
+        scheduleMeasurement()
     }
 
     func applyFocus() {
@@ -264,6 +315,7 @@ private final class RemoteInputAccessory: UIInputView {
     private lazy var height = heightAnchor.constraint(equalToConstant: barHeight)
     private var barHeight: CGFloat = 99
     var onHeightChange: (() -> Void)?
+    var onLayout: (() -> Void)?
 
     init(keyboard: RemoteKeyboard, onInput: @escaping () -> Void) {
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 99), inputViewStyle: .keyboard)
@@ -300,6 +352,7 @@ private final class RemoteInputAccessory: UIInputView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.width > 0 { fit(width: bounds.width, insets: safeAreaInsets) }
+        onLayout?()
     }
 
     override var intrinsicContentSize: CGSize {
