@@ -318,13 +318,22 @@ extension TouchMotionTests {
         let click = try #require(clicks.first)
         #expect(abs(click.x - client.framebufferSize.width / 2) < 0.01)
         #expect(abs(click.y - client.framebufferSize.height / 8) < 0.01)
-        #expect(client.events.count == 4)
+        #expect(client.events == [
+            "pointer:0:640,104", "pointer:1:640,104", "pointer:0:640,104",
+            "pointer:0:640,104", "pointer:4:640,104", "pointer:0:640,104"
+        ])
+        canvas.finishTouch([.dragBegan(CGPoint(x: 80, y: 160)), .dragEnded])
+        // The square viewport crops 224 pixels from each side of the 1280 × 832 desktop.
+        #expect(client.events.suffix(3) == ["pointer:0:432,416", "pointer:1:432,416", "pointer:0:432,416"])
+        #expect(clicks == [click])
         canvas.updateHover(at: location, active: true)
         #expect(!cursor.isHidden)
         canvas.updateHover(at: .zero, active: false)
         #expect(cursor.isHidden)
         client.attemptGeneration += 1
-        canvas.finishTouch([.desktop(.nextSpace)])
+        let before = client.events
+        canvas.finishTouch([.desktop(.nextSpace), .click(location, 1), .dragBegan(location)])
+        #expect(client.events == before)
         #expect(gestures == [.missionControl])
     }
 }

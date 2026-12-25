@@ -354,6 +354,53 @@ struct LoopbackRFBIntegrationTests {
         #expect(Array(events.suffix(2)) == [.pointer(1, 20, 16), .pointer(0, 20, 16)])
     }
 
+    @Test(arguments: [false, true])
+    func directTapsRetargetBeforeTypingOnTheWire(encrypted: Bool) async throws {
+        let server: LoopbackRFBServer
+        let client: RootshellSessionClient
+        var profile: MacProfile
+        if encrypted {
+            server = try LoopbackRFBServer(scripts: [.apple(), .apple(.scaledEncrypted)])
+            (client, profile) = startupSession(server, standard: true)
+            profile.displaySizingMode = .physical
+        } else {
+            (server, client, profile) = try configuredSession()
+        }
+        let canvas = RemoteCanvas(client: client)
+        defer {
+            canvas.detach()
+            canvas.removeFromSuperview()
+            client.disconnect()
+        }
+        try await client.connect(to: profile) { "fixture" }
+        try await waitUntil { client.isInputReady && client.framebufferSize.width == (encrypted ? 2560 : 192) }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        canvas.frame.size = client.framebufferSize
+        window.addSubview(canvas)
+        canvas.configure(size: client.framebufferSize, mode: .directTouch, resetCounter: 0, allowsInput: true,
+                         generation: client.attemptGeneration, fillsScreen: true, onInteraction: {})
+        canvas.layoutIfNeeded()
+        let keyboard = RemoteKeyboard(client: client)
+        let a = CGPoint(x: 20, y: 16), b = CGPoint(x: 140, y: 64)
+        // No wait between tapping a new field and typing the first character.
+        for (point, text) in [(a, "a"), (b, "中"), (a, "b")] {
+            canvas.finishTouch([.click(point, 1)])
+            keyboard.commit(text)
+        }
+        await keyboard.waitForIdle()
+        await client.flushInput()
+        try await waitUntil { server.observedInputs.last == .key(false, 0x62) }
+        let scale: UInt16 = encrypted ? 2 : 1
+        let ax = 20 * scale, ay = 16 * scale, bx = 140 * scale, by = 64 * scale
+        #expect(server.observedInputs == [
+            .pointer(0, ax, ay), .pointer(1, ax, ay), .pointer(0, ax, ay), .key(true, 0x61), .key(false, 0x61),
+            .pointer(0, bx, by), .pointer(1, bx, by), .pointer(0, bx, by), .key(true, 0x1004e2d), .key(false, 0x1004e2d),
+            .pointer(0, ax, ay), .pointer(1, ax, ay), .pointer(0, ax, ay), .key(true, 0x62), .key(false, 0x62)
+        ])
+        #expect(server.frameTraffic.encryptedPointers == (encrypted ? 9 : 0))
+    }
+
     @Test func touchDesktopShortcutsAndSelectedPinyinAreOrderedOnTheWire() async throws {
         let (server, client, profile) = try configuredSession()
         defer { client.disconnect() }

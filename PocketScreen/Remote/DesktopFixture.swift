@@ -54,7 +54,7 @@ final class RecordingMockSessionClient: RemoteSessionClient {
         #if targetEnvironment(simulator)
         if drawDesktop && matchesViewport && fixtureArgument("-ui-fixture") == "desktop"
             && ProcessInfo.processInfo.arguments.contains("-finder-fixture") {
-            finder = FinderFixture()
+            finder = FinderFixture(testFocus: ProcessInfo.processInfo.arguments.contains("-focus-fixture"))
         }
         #endif
         if drawDesktop && finder == nil { display.contents = Self.desktopImage(workspace: framebufferSize) }
@@ -220,7 +220,11 @@ final class RecordingMockSessionClient: RemoteSessionClient {
     }
 
     var framebufferLayer: CALayer? { display }
-    var eventLog: String { events.joined(separator: " ") }
+    var eventLog: String {
+        let log = events.joined(separator: " ")
+        guard !events.isEmpty, let contents = finder?.fieldContents else { return log }
+        return "\(log) \(contents)"
+    }
 
     func layoutFramebuffer(in bounds: CGRect, scale: CGFloat) {
         framebufferLayouts += 1

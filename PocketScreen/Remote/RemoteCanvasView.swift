@@ -555,13 +555,21 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
         reconcileDisplayLink()
     }
 
+    // A finger has no hover phase. Move before pressing so a remote control
+    // that hit-tests the current pointer doesn't use the last field's position.
+    private func positionForDirectPress(at location: CGPoint) -> Bool {
+        guard ready, viewportTransform.frame.contains(location) else { return false }
+        pointer = viewportTransform.framebufferPoint(location)
+        sendPointer(mask: 0)
+        return true
+    }
+
     private func handle(_ actions: [TouchMotion.Action]) {
         for action in actions {
             switch action {
             case .click(let location, let mask):
                 if mode == .directTouch {
-                    guard viewportTransform.frame.contains(location) else { continue }
-                    pointer = viewportTransform.framebufferPoint(location)
+                    guard positionForDirectPress(at: location) else { continue }
                     showTap(at: location)
                 }
                 sendPointer(mask: mask)
@@ -570,10 +578,7 @@ final class RemoteCanvas: UIView, UIPointerInteractionDelegate {
                     onDirectClick(pointer, convert(location, to: window))
                 }
             case .dragBegan(let location):
-                if mode == .directTouch {
-                    guard viewportTransform.frame.contains(location) else { continue }
-                    pointer = viewportTransform.framebufferPoint(location)
-                }
+                if mode == .directTouch && !positionForDirectPress(at: location) { continue }
                 showTap(at: viewportTransform.screenPoint(pointer))
                 heldMask = 1
                 sendPointer(mask: heldMask)

@@ -2,6 +2,10 @@
 
 Copyright 2026 timotheegao. [Apache-2.0 license](LICENSE) · [PocketScreen repository](https://github.com/timotheegao/PocketScreen)
 
+## 1.4 · Build 20
+
+- Move the remote pointer to the touch location before a click or drag so controls can hit-test the new position when switching fields with the keyboard open.
+
 ## 1.4 · Build 19
 
 - Present an edge-to-edge touch desktop with floating controls, local tap feedback and a pointer for indirect input.

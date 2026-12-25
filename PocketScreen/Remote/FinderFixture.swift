@@ -9,20 +9,29 @@ final class FinderFixture {
     private let clip = CALayer()
     private let files = CALayer()
     private let search = CALayer()
+    private let secondSearch: CALayer?
     private var density: CGFloat = 1
     private var pressed = false
     private var drag: CGPoint?
-    private var focused = false
-    private var query = ""
+    private var lastPosition: CGPoint?
+    private var focused: CALayer?
+    private var keyboardTarget: CALayer?
+    private var queries = ["", ""]
     private var beforeFocus: CGImage?
     private var searchImage: CGImage?
-    private var field: CGRect { search.bounds.insetBy(dx: 6, dy: 6) }
+    private var secondImage: CGImage?
 
-    init() {
+    var fieldContents: String? {
+        secondSearch == nil ? nil : "A:\(queries[0]) B:\(queries[1])"
+    }
+
+    init(testFocus: Bool = false) {
+        secondSearch = testFocus ? CALayer() : nil
         root.anchorPoint = .zero
         root.addSublayer(window)
         window.addSublayer(clip)
         window.addSublayer(search)
+        if let secondSearch { window.addSublayer(secondSearch) }
         clip.addSublayer(files)
         clip.masksToBounds = true
         window.shadowColor = UIColor.black.cgColor
@@ -37,6 +46,7 @@ final class FinderFixture {
         let wide = w > h
         drag = nil
         pressed = false
+        lastPosition = nil
         root.bounds = CGRect(origin: .zero, size: workspace)
         if root.superlayer == nil { display.addSublayer(root) }
         window.frame = CGRect(x: (wide ? 0.135 : 0.055) * w, y: 0.25 * h - 28,
@@ -46,6 +56,11 @@ final class FinderFixture {
         let searchWidth = min(254, (wide ? 0.20 : 0.34) * w)
         search.frame = CGRect(x: 0.7 * w - window.frame.minX - searchWidth / 2, y: 8,
                               width: searchWidth, height: 40).integral
+        if let secondSearch {
+            let width = min(searchWidth, w * 0.16)
+            secondSearch.frame = CGRect(x: 0.3 * w - window.frame.minX - width / 2, y: 8,
+                                        width: width, height: 40).integral
+        }
         clip.frame = CGRect(x: side, y: 56, width: max(1, window.bounds.width - side),
                             height: max(1, window.bounds.height - 84))
         let columns = max(2, Int(clip.bounds.width / 110))
@@ -69,16 +84,26 @@ final class FinderFixture {
         CGPoint(x: point.x / density - window.frame.minX, y: point.y / density - window.frame.minY)
     }
 
+    private func field(at p: CGPoint) -> CALayer? {
+        if search.frame.contains(p) { return search }
+        if let secondSearch, secondSearch.frame.contains(p) { return secondSearch }
+        return nil
+    }
+
     func pointer(_ point: CGPoint, mask: UInt8) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let p = local(point)
+        if mask == 0 { lastPosition = p }
         if mask == 1 && !pressed {
-            let hit = search.frame.contains(p)
-            beforeFocus = searchImage
-            if focused != hit { focused = hit; updateSearch() }
-            if !hit && window.bounds.contains(p) && p.y < 56 { drag = p }
+            let hit = field(at: p)
+            // The focus fixture paints the caret at the click but routes keys using
+            // the last unpressed pointer position. A missing move can leave them apart.
+            keyboardTarget = secondSearch == nil ? hit : field(at: lastPosition ?? p)
+            beforeFocus = hit === search ? searchImage : secondImage
+            if focused !== hit { focused = hit; updateSearch() }
+            if hit == nil && window.bounds.contains(p) && p.y < 56 { drag = p }
         }
         if let drag {
             var frame = window.frame
@@ -99,7 +124,9 @@ final class FinderFixture {
     }
 
     func type(_ key: UInt32) {
-        guard focused else { return }
+        guard let keyboardTarget else { return }
+        let index = keyboardTarget === search ? 0 : 1
+        var query = queries[index]
         switch key {
         case 0xff08: if !query.isEmpty { query.removeLast() }
         case 0xff1b: query = ""
@@ -107,6 +134,7 @@ final class FinderFixture {
             if let scalar = Unicode.Scalar(key & 0x00ff_ffff) { query.unicodeScalars.append(scalar) }
         default: return
         }
+        queries[index] = query
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         updateSearch()
@@ -114,9 +142,10 @@ final class FinderFixture {
     }
 
     func detectTextInput(at point: CGPoint) async -> Bool {
-        guard let old = beforeFocus, let new = searchImage else { return false }
+        guard let old = beforeFocus, let focused,
+              let new = focused === search ? searchImage : secondImage else { return false }
         let p = local(point)
-        let pixel = CGPoint(x: (p.x - search.frame.minX) * density, y: (p.y - search.frame.minY) * density)
+        let pixel = CGPoint(x: (p.x - focused.frame.minX) * density, y: (p.y - focused.frame.minY) * density)
         let region = CGRect(x: 0, y: 0, width: old.width, height: old.height)
         let previous = await TextFocusSample.read(.image(old, region), at: pixel, previous: nil, textCursor: false)
         let sample = await TextFocusSample.read(.image(new, region), at: pixel, previous: previous, textCursor: true)
@@ -131,23 +160,31 @@ final class FinderFixture {
     }
 
     private func updateSearch() {
-        searchImage = image(search.bounds.size) { _ in
-            self.fill(self.field, self.focused ? .white : self.ink(0xf0f0f4), radius: 8)
-            if self.focused {
+        drawSearch(search, query: queries[0])
+        if let secondSearch { drawSearch(secondSearch, query: queries[1]) }
+    }
+
+    private func drawSearch(_ layer: CALayer, query: String) {
+        let active = focused === layer
+        let field = layer.bounds.insetBy(dx: 6, dy: 6)
+        let rendered = image(layer.bounds.size) { _ in
+            self.fill(field, active ? .white : self.ink(0xf0f0f4), radius: 8)
+            if active {
                 self.ink(0x3e94ff).setStroke()
-                let path = UIBezierPath(roundedRect: self.field.insetBy(dx: -1, dy: -1), cornerRadius: 9)
+                let path = UIBezierPath(roundedRect: field.insetBy(dx: -1, dy: -1), cornerRadius: 9)
                 path.lineWidth = 2.5
                 path.stroke()
             }
             self.icon("magnifyingglass", at: CGPoint(x: 22, y: 20), size: 13, color: .gray)
-            let value = self.query.isEmpty ? self.localized("Search", "搜索") : String(self.query.suffix(12))
-            let length = self.label(value, 35, 20, 13, color: self.query.isEmpty ? .gray : .black)
-            if self.focused {
-                let x = self.query.isEmpty ? 33 : min(36 + length, self.field.maxX - 5)
+            let value = query.isEmpty ? self.localized("Search", "搜索") : String(query.suffix(12))
+            let length = self.label(value, 35, 20, 13, color: query.isEmpty ? .gray : .black)
+            if active {
+                let x = query.isEmpty ? 33 : min(36 + length, field.maxX - 5)
                 self.fill(CGRect(x: x, y: 12, width: 1.5, height: 16), .systemBlue)
             }
         }
-        search.contents = searchImage
+        layer.contents = rendered
+        if layer === search { searchImage = rendered } else { secondImage = rendered }
     }
 
     private let chinese = Bundle.main.preferredLocalizations.first?.hasPrefix("zh") == true
@@ -212,13 +249,18 @@ final class FinderFixture {
             icon(item.0, at: CGPoint(x: 28, y: y), size: 14, color: ink(0x007aff))
             if side > 116 { label(localized(item.1, item.2), 45, y, 13, .medium, color: ink(0x34333a)) }
         }
-        let gray = ink(0x5f606a)
-        icon("chevron.left", at: CGPoint(x: side + 22, y: 28), size: 14, color: gray)
-        icon("chevron.right", at: CGPoint(x: side + 53, y: 28), size: 14, color: .lightGray)
-        let title = label(localized("Documents", "文稿"), side + 78, 28, 16, .semibold, color: ink(0x303039))
-        for (index, symbol) in ["ellipsis.circle", "square.and.arrow.up", "square.grid.2x2", "list.bullet"].enumerated() {
-            let x = search.frame.minX - 23 - 38 * CGFloat(index)
-            if x > side + 100 + title { icon(symbol, at: CGPoint(x: x, y: 28), size: 16, color: gray) }
+        if let secondSearch {
+            let middle = (secondSearch.frame.maxX + search.frame.minX) / 2
+            label(localized("Documents", "文稿"), middle, 28, 16, .semibold, color: ink(0x303039), centered: true)
+        } else {
+            let gray = ink(0x5f606a)
+            icon("chevron.left", at: CGPoint(x: side + 22, y: 28), size: 14, color: gray)
+            icon("chevron.right", at: CGPoint(x: side + 53, y: 28), size: 14, color: .lightGray)
+            let title = label(localized("Documents", "文稿"), side + 78, 28, 16, .semibold, color: ink(0x303039))
+            for (index, symbol) in ["ellipsis.circle", "square.and.arrow.up", "square.grid.2x2", "list.bullet"].enumerated() {
+                let x = search.frame.minX - 23 - 38 * CGFloat(index)
+                if x > side + 100 + title { icon(symbol, at: CGPoint(x: x, y: 28), size: 16, color: gray) }
+            }
         }
         for y in [CGFloat(55), rect.maxY - 28] {
             fill(CGRect(x: side, y: y, width: w - side, height: 0.5), ink(0xd9d9e0))

@@ -199,7 +199,9 @@ final class PocketScreenUITests: XCTestCase {
         attachScreenshot("Portrait Zoomed Keyboard")
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let keyboardEvents = eventLog(app).split(separator: " ")
-        XCTAssertEqual(keyboardEvents.filter { $0.hasPrefix("pointer:0:") }.count, 2)
+        // Each direct click has a positioning event and a release, both with no buttons held.
+        XCTAssertEqual(keyboardEvents.filter { $0.hasPrefix("pointer:0:") }.count, 4)
+        XCTAssertEqual(keyboardEvents.filter { $0.hasPrefix("pointer:1:") }.count, 2)
         let after = keyboardEvents.last
         func coordinate(_ event: Substring?) -> [Int] {
             event?.split(separator: ":").last?.split(separator: ",").compactMap { Int($0) } ?? []
@@ -273,7 +275,7 @@ final class PocketScreenUITests: XCTestCase {
         openControls(app)
         mode.tap()
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.58)).tap()
-        waitForEvent("wake pointer:1:", in: app)
+        waitForEvent("wake pointer:0:", in: app)
         app.buttons["unlock.fill"].tap()
         waitForEvent("fill down:41 up:41 down:21 up:21", in: app)
         XCTAssertFalse(eventLog(app).contains("return down:ff0d"))
@@ -282,7 +284,7 @@ final class PocketScreenUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         sendReturn.tap()
         waitForEvent("return down:ff0d up:ff0d", in: app)
-        XCTAssertNotNil(eventLog(app).range(of: #"wake pointer:1:[^ ]+ pointer:0:[^ ]+ auth fill down:41 up:41 down:21 up:21 return down:ff0d up:ff0d"#,
+        XCTAssertNotNil(eventLog(app).range(of: #"wake pointer:0:(\d+,\d+) pointer:1:\1 pointer:0:\1 auth fill down:41 up:41 down:21 up:21 return down:ff0d up:ff0d"#,
                                             options: .regularExpression), eventLog(app))
         attachScreenshot("Unlock")
     }
@@ -980,6 +982,54 @@ final class PocketScreenUITests: XCTestCase {
         XCTAssertGreaterThan(events.filter { $0.hasPrefix("pointer:1:") }.count, 4)
         XCTAssertFalse(keyboard.exists)
         attachScreenshot("Touch Drag")
+    }
+
+    func testDirectClicksRetargetTypingWhileFloatingKeyboardRemainsOpen() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-fixture", "desktop", "-match-fixture", "-video-fixture", "-finder-fixture", "-focus-fixture"]
+        launch(app)
+        let canvas = app.otherElements["remote.canvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForLandscape(app)
+        let geometry = canvas.frame
+        let resolution = try XCTUnwrap(canvas.value as? String)
+        let width = try XCTUnwrap(Double(resolution.components(separatedBy: " × ")[0]))
+        control("keyboard", in: app)
+        let close = app.buttons["floating.close"]
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // Check the field contents independently of the visible focus ring.
+        let search = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.25))
+        let other = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.25))
+        search.tap()
+        app.buttons["floating.key.a"].tap()
+        other.tap()
+        app.buttons["floating.key.b"].tap()
+        search.tap()
+        app.buttons["floating.language"].tap()
+        for letter in "nihao" { app.buttons["floating.key.\(letter)"].tap() }
+        let first = app.buttons["floating.candidate.0"]
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertEqual(first.label, "你好")
+        first.tap()
+        let greeting = "down:1004f60 up:1004f60 down:100597d up:100597d"
+        waitForEvent(greeting, in: app)
+        attachScreenshot("Touch Retarget")
+
+        let log = eventLog(app)
+        let targets = log.split(separator: " ").filter { $0.hasPrefix("pointer:1:") }
+            .map { String($0.dropFirst("pointer:1:".count)) }
+        guard targets.count == 3 else { return XCTFail("Expected three direct clicks. \(log)") }
+        let a = targets[0], b = targets[1]
+        XCTAssertNotEqual(a, b)
+        XCTAssertEqual(try XCTUnwrap(Double(a.components(separatedBy: ",")[0])), width * 0.70, accuracy: width * 0.02)
+        XCTAssertEqual(try XCTUnwrap(Double(b.components(separatedBy: ",")[0])), width * 0.30, accuracy: width * 0.02)
+        func click(_ point: String) -> String { "pointer:0:\(point) pointer:1:\(point) pointer:0:\(point)" }
+        XCTAssertEqual(log, "\(click(a)) down:61 up:61 \(click(b)) down:62 up:62 \(click(a)) \(greeting) A:a你好 B:b")
+        XCTAssertTrue(close.isHittable)
+        XCTAssertEqual(canvas.frame, geometry)
+        XCTAssertEqual(canvas.value as? String, resolution)
     }
 
     func testAutomaticKeyboardAvoidsFieldWithoutOverwritingDraggedPosition() {
